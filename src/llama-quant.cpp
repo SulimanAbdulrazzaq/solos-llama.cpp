@@ -235,6 +235,11 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     const int nthread
 ) {
     const ggml_type_traits * qtype = ggml_get_type_traits(type);
+    if (ggml_solos_is_type(type)) {
+        // a SOLOS tensor holds codes: its weights need the tile's scales; a SOLOS file is decoded first
+        // (llama_model_quantize -> llama_solos_quantize), so a SOLOS type never reaches this point from it
+        throw std::runtime_error(format("type %s is a SOLOS storage type: it is decoded by llama_solos_quantize, not here", ggml_type_name(type)));
+    }
     if (ggml_is_quantized(type) || ggml_needs_scale(type)) {
         if (qtype->to_float == nullptr) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
@@ -3800,7 +3805,16 @@ llama_model_quantize_params llama_model_quantize_default_params() {
 }
 
 uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params) {
-    try { llama_model_quantize_impl(fname_inp, fname_out, params); }
+    try {
+        if (llama_solos_is_file(fname_inp)) {
+            // a SOLOS GGUF: quantized from its decoded weights (llama-solos.h)
+            llama_solos_quantize(fname_inp, fname_out, [&](const std::string & dense) {
+                llama_model_quantize_impl(dense, fname_out, params);
+            });
+        } else {
+            llama_model_quantize_impl(fname_inp, fname_out, params);
+        }
+    }
     catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
         return 1;

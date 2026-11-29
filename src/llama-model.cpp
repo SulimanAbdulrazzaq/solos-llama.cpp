@@ -435,6 +435,13 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
+    {
+        // a SOLOS tensor (LLAMA_SOLOS_TENSOR_SPLIT=1): split as mainline splits its weight's name (llama-solos-tp.cpp)
+        ggml_backend_meta_split_state solos_state;
+        if (ud->model->solos.active && llama_solos_meta_state(*ud->model, tensor, solos_state)) {
+            return solos_state;
+        }
+    }
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
@@ -553,10 +560,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
         }
-        const ggml_tensor * tensor_axis_0 = suffix.empty() ? tensor : ud->model->get_tensor((prefix + suffix).c_str());
+        // SOLOS (llama-solos-tp.cpp): a partner that is a SOLOS weight (or not created yet) is its logical tensor
+        const ggml_tensor * tensor_axis_0 = suffix.empty() ? tensor : llama_solos_meta_partner(*ud->model, prefix + suffix);
         if (tensor_axis_0 == nullptr) {
             GGML_ASSERT(!suffix_fallback.empty());
-            tensor_axis_0 = ud->model->get_tensor((prefix + suffix_fallback).c_str());
+            tensor_axis_0 = llama_solos_meta_partner(*ud->model, prefix + suffix_fallback);
         }
         GGML_ASSERT(tensor_axis_0 != nullptr);
         return {axis, tensor_axis_0, il, rotation};
@@ -1589,6 +1597,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     }
 
     load_hparams_hadamard(ml);
+    llama_solos_load_hparams(solos, ml, ml.arch_name);
+    ml.solos = solos.active ? &solos : nullptr;   // the loader places the SOLOS weights (llama-solos-device.h)
 
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
@@ -1781,6 +1791,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // per-arch hparams
     load_arch_hparams(ml);
+    llama_solos_loop_hparams(solos_loop, ml, ml.arch_name, hparams);   // SOLOS: a loop of solos.loop.*, if any
 
     pimpl->n_bytes = ml.n_bytes;
 
@@ -1831,6 +1842,16 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
+    if (solos.active && split_mode == LLAMA_SPLIT_MODE_ROW) {
+        // SOLOS weights are cut into row shards across the devices (llama-solos-split.cpp)
+        std::vector<ggml_backend_dev_t> solos_devs;
+        for (const auto & d : devices) {
+            solos_devs.push_back(d.dev);
+        }
+        llama_solos_row_split(solos, solos_devs, params.tensor_split);
+    }
+    // SOLOS weights in tensor parallelism (llama-solos-tp.cpp; LLAMA_SOLOS_TENSOR_SPLIT=1, else nothing changes)
+    llama_solos_tp_begin(solos, ml, split_mode == LLAMA_SPLIT_MODE_TENSOR ? &get_split_state_ud : nullptr);
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
@@ -1978,6 +1999,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         post_arch_tensors(ml);
     }
+
+    if (solos_loop.active) {
+        // SOLOS loop (llama-solos-loop.h): the stored blocks' tensors exist now; every cache slot runs one of them, in
+        // execution order, and shares its tensors (a SOLOS tile serves every pass) and its device
+        llama_solos_loop_expand(solos_loop, hparams);
+        const std::vector<llama_layer> stored = layers;
+        const auto stored_dev = pimpl->dev_layer;
+        layers.resize(hparams.n_layer_all);
+        pimpl->dev_layer.resize(hparams.n_layer_all);
+        for (uint32_t s = 0; s < hparams.n_layer_all; ++s) {
+            layers[s] = stored[solos_loop.block_of(s)];
+            pimpl->dev_layer[s] = stored_dev[solos_loop.block_of(s)];
+        }
+    }
+
+    llama_solos_load_tensors(solos, ml);
 
     ml.done_getting_tensors();
 
@@ -2127,6 +2164,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
         }
     }
+
+    // the SOLOS tensors are read from the file here: they do not go through load_all_data
+    llama_solos_finish(solos, ml, tensors_by_name, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    llama_solos_tp_end(solos);
 
     if (ml.no_alloc) {
         return true;
@@ -2617,6 +2658,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
+    }
+    for (const auto & [buft, size] : solos.memory) {
+        ret[buft] += size;   // the tensors of the SOLOS weights loaded beside llama's own buffers
     }
     return ret;
 }

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <cstring>
 #include <string>
 #include <unordered_set>
@@ -20,6 +21,11 @@
 llama_model_saver::llama_model_saver(const struct llama_model * model) :
         gguf_ctx(gguf_init_empty()), model(model), llm_kv(model->arch) {
     GGML_ASSERT(llama_arch_supports_save(model->arch));
+    if (model->solos.active) {
+        // the tensors of a SOLOS weight are loaded by llama-solos.cpp, not by the architecture: the saver would lose them
+        gguf_free(gguf_ctx);
+        throw std::runtime_error("a SOLOS model cannot be saved by llama.cpp: keep the SOLOS GGUF, or write a new one from the .usb");
+    }
 }
 
 llama_model_saver::~llama_model_saver() {

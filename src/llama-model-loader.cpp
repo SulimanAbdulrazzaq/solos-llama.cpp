@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-solos-device.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -72,6 +73,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_IQ4_XS:    name = LLAMA_FTYPE_PREFIX "IQ4_XS - 4.25 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ3_S:     name = LLAMA_FTYPE_PREFIX "IQ3_S - 3.4375 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ3_M:     name = LLAMA_FTYPE_PREFIX "IQ3_S mix - 3.66 bpw"; break;
+        case LLAMA_FTYPE_SOLOS:            name = LLAMA_FTYPE_PREFIX "SOLOS"; break;
         default:                           name = LLAMA_FTYPE_PREFIX "unknown, may not work"; break;
     }
     return (ftype & LLAMA_FTYPE_GUESSED) ? name : name + guessed_prefix_len;
@@ -869,7 +871,10 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
             default:
                 {
-                    LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    // a SOLOS file states its file type; its most frequent tensor type is a storage detail
+                    if (gguf_find_key(metadata, "solos.format_version") < 0) {
+                        LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                    }
                     ftype = LLAMA_FTYPE_ALL_F32;
                 } break;
         }
@@ -970,13 +975,19 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::vector<int64_t> & ne,
         bool required,
         bool allow_reshape) const {
-    const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
+    const auto solos_handle = solos_alias.find(name);
+    const struct ggml_tensor * cur = get_tensor_meta(solos_handle != solos_alias.end() ? solos_handle->second.c_str() : name.c_str());
 
     if (cur == NULL) {
         if (!required) {
             return NULL;
         }
         throw std::runtime_error(format("%s: tensor '%s' not found", __func__, name.c_str()));
+    }
+
+    if (solos_weights.count(name)) {
+        // a SOLOS weight: the tensor holds packed bytes, its logical shape is in the SOLOS tile table
+        return cur;
     }
 
     bool is_ok = true;
@@ -1383,6 +1394,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
         }
 
+        if (solos_weights.count(tn.str())) {
+            // a SOLOS weight goes to the device of its layer that runs its SOLOS operations, else to the CPU backend;
+            // the tensors loaded beside it follow it. A tensor override (--override-tensor, --cpu-moe) is honored, and
+            // a weight created twice gets its own sidecars on its second buffer type (llama-solos-device.h).
+            ggml_backend_buffer_type_t override_buft = nullptr;
+            for (const auto * overrides = tensor_buft_overrides; overrides && overrides->pattern && !override_buft; ++overrides) {
+                override_buft = std::regex_search(tn.str(), std::regex(overrides->pattern)) ? overrides->buft : nullptr;
+            }
+            return llama_solos_select_buft(*this, tn.str(), *buft_list, override_buft, (flags & TENSOR_DUPLICATED) != 0);
+        }
+
         ggml_backend_buffer_type_t buft = nullptr;
 
         // check overrides
@@ -1497,13 +1519,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    const bool is_solos = solos_weights.count(tn.str()) > 0;
+
+    if ((flags & TENSOR_READ_LAZY) && !is_solos) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
 
     ggml_tensor t_meta = *cur;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
+    if ((flags & TENSOR_ALLOW_RESHAPE) && !is_solos) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             if (dim == 0) {

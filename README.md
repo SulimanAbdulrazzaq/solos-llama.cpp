@@ -1,3 +1,7 @@
+> **This is the SOLOS fork of llama.cpp.** It runs SOLOS GGUF files (sub-3-bit, mixed-codec, computed packed).
+> Build, run and backends: [SOLOS.md](SOLOS.md). Credits: [NOTICE-SOLOS.md](NOTICE-SOLOS.md).
+> Base: llama.cpp `3cadf644`. Everything below is upstream's README.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

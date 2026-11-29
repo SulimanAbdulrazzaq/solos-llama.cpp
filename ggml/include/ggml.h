@@ -260,7 +260,16 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // 44 .. 127: free for mainline. SOLOS storage types (ggml-solos.h): 128 .. 135, reserved through 159.
+        GGML_TYPE_SOLOS_B1 = 128, // 1 bit per element, most significant bit first: packed signs
+        GGML_TYPE_SOLOS_U2 = 129, // k-bit codes, least significant bit first, rows byte-aligned
+        GGML_TYPE_SOLOS_U3 = 130,
+        GGML_TYPE_SOLOS_U4 = 131,
+        GGML_TYPE_SOLOS_U5 = 132,
+        GGML_TYPE_SOLOS_U6 = 133,
+        GGML_TYPE_SOLOS_U7 = 134,
+        GGML_TYPE_SOLOS_U8 = 135,
+        GGML_TYPE_COUNT   = 160,
     };
 
     // [TAG_GGML_PREC]
@@ -434,6 +443,10 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_SOLOS_MUL_MAT,     // ggml-solos.h: y = W x from a tile's packed bytes
+        GGML_OP_SOLOS_MUL_MAT_ID,  //               one codec group of a layer's experts
+        GGML_OP_SOLOS_GET_ROWS,    //               rows of an embedding tile
 
         GGML_OP_COUNT,
     };

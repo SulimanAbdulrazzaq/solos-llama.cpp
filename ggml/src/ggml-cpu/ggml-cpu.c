@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "solos-ops.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -2028,6 +2029,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
             } break;
+        case GGML_OP_SOLOS_MUL_MAT:
+            {
+                ggml_compute_forward_solos_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_SOLOS_MUL_MAT_ID:
+            {
+                ggml_compute_forward_solos_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_SOLOS_GET_ROWS:
+            {
+                ggml_compute_forward_solos_get_rows(params, tensor);
+            } break;
         case GGML_OP_OUT_PROD:
             {
                 ggml_compute_forward_out_prod(params, tensor);
@@ -2521,8 +2534,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_OUT_PROD:
         case GGML_OP_SET_ROWS:
+        case GGML_OP_SOLOS_MUL_MAT:
+        case GGML_OP_SOLOS_MUL_MAT_ID:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_SOLOS_GET_ROWS:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_GET_ROWS:
             {
@@ -3066,6 +3085,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                    } break;
+                case GGML_OP_SOLOS_MUL_MAT:
+                case GGML_OP_SOLOS_MUL_MAT_ID:
+                    {
+                        cur = ggml_solos_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

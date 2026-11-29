@@ -1,0 +1,89 @@
+# SOLOS fork of llama.cpp
+
+This fork runs **SOLOS GGUF files**: models compressed by SOLOS, a sub-3-bit compressor that mixes codecs inside one
+model (EXL3 trellis tiles and others) under a whole-model bit budget. A SOLOS GGUF keeps every tile in its stored,
+compressed form; this fork computes with the tiles packed (the weights are decoded in registers, never expanded in
+memory). Mainline llama.cpp cannot load these files.
+
+Base: llama.cpp [`3cadf644`](https://github.com/ggml-org/llama.cpp/commit/3cadf644b73227331a55bd80b0959ca6a13fc775)
+(master of 2026-11-28). Everything else in this tree is upstream llama.cpp, unchanged except for the hooks the SOLOS
+operations need.
+
+## Build
+
+```bash
+# NVIDIA GPU (CUDA 12.x; sm_75 and newer)
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target llama-server llama-cli llama-completion llama-bench llama-perplexity
+
+# CPU only
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target llama-server llama-cli
+```
+
+### Windows with an NVIDIA GPU
+
+1. Install Visual Studio 2022 Build Tools (workload "Desktop development with C++"), the CUDA Toolkit 12.x and CMake.
+2. In a "x64 Native Tools Command Prompt for VS 2022":
+
+```bat
+cmake -B build -DGGML_CUDA=ON
+cmake --build build --config Release -j --target llama-server llama-cli
+build\bin\Release\llama-server.exe -m MODEL.solos.gguf -ngl 99 --jinja
+```
+
+Or run the Linux CUDA build inside WSL2: the NVIDIA GPU works there.
+
+Prebuilt binaries (Linux x86-64 CUDA 12.8 with every common NVIDIA card from sm_75 to sm_120; Windows x86-64 CPU) are on
+the Releases page.
+
+## Run
+
+```bash
+./build/bin/llama-server -m MODEL.solos.gguf -ngl 99 --jinja
+./build/bin/llama-cli    -m MODEL.solos.gguf -ngl 99 --jinja
+```
+
+`--jinja` is needed for chat with models whose template llama.cpp reads through Jinja (Inkling 2 Mini is one).
+
+## Backends
+
+| Backend | State |
+|---|---|
+| CPU (x86-64, ARM) | supported |
+| CUDA (NVIDIA, sm_75+) | supported; prefill on the tensor cores from sm_80 |
+| Metal, Vulkan, ROCm/HIP, SYCL, OpenCL, WebGPU | not yet: SOLOS tensors stay on the CPU there |
+
+## Speed (measured)
+
+Inkling 2 Mini at 2.43 BPW (SOLOS GGUF, 8.09 GB), every layer on one NVIDIA L4 (24 GB), `llama-bench`:
+
+| | prompt 512 | prompt 2048 | generation |
+|---|---|---|---|
+| tensor-core prefill (default) | **888 t/s** | **851 t/s** | 37.0 t/s |
+| `GGML_SOLOS_EXL3_MMA=0` | 36 t/s | 35 t/s | 35.9 t/s |
+
+WikiText-2 perplexity (4 x 512 tokens): 7.136 with the tensor-core prefill, 7.142 with the plain kernels.
+
+## Switches (environment)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GGML_SOLOS_EXL3_MMA` | `1` | EXL3 prefill on the tensor cores (sm_80+). `0`: the plain kernels |
+| `GGML_SOLOS_EXL3_TILE` | `1` | EXL3 generation (up to 8 tokens) by the tile kernels. `0`: the plain kernels |
+
+## Checks
+
+`llama-solos-cuda-check kernels --full` runs every SOLOS kernel of a device against the reference kernels (bars: max
+relative error 2e-2, cosine 0.9995). `llama-solos-cuda-check model MODEL.gguf --tokens 1,2,3` compares a whole model on
+the device with the host run.
+
+## Using it from other apps
+
+Any app that starts an external `llama-server` can use this build. Unsloth Studio reads a custom llama.cpp folder
+(`UNSLOTH_LLAMA_CPP_PATH=<folder>`, or `LLAMA_SERVER_PATH=<path to llama-server>`); not tested here yet.
+
+## Credits
+
+See [NOTICE-SOLOS.md](NOTICE-SOLOS.md). llama.cpp is MIT licensed ([LICENSE](LICENSE)); the SOLOS additions are under
+the same licence.

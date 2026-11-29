@@ -550,6 +550,13 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, rpc_dispatch
                        response.major, response.minor, response.patch);
         return false;
     }
+    if (response.patch != RPC_PROTO_PATCH_VERSION) {
+        // SOLOS: the SOLOS operations and storage types follow every mainline id, so a mainline server still serves
+        // mainline graphs; a SOLOS weight or operation sent to it is refused there (its op and type ranges end before)
+        LOG_WARN("RPC server %d.%d.%d is not a SOLOS fork build (%d.%d.%d): SOLOS weights cannot run on it\n",
+                       response.major, response.minor, response.patch,
+                       RPC_PROTO_MAJOR_VERSION, RPC_PROTO_MINOR_VERSION, RPC_PROTO_PATCH_VERSION);
+    }
 
     sock->update_caps(response.conn_caps);
     flags = (rpc_dispatcher_flags) response.flags;

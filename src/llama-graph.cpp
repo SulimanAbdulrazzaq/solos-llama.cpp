@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-solos.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1762,6 +1763,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    solos            (params.solos),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1782,6 +1784,17 @@ ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
     return cvec->apply_to(ctx0, cur, il);
+}
+
+ggml_tensor * llm_graph_context::build_get_rows(
+          ggml_tensor * w,
+          ggml_tensor * ids) const {
+    if (solos) {
+        if (const llama_solos_weight * sw = solos->find(w)) {
+            return solos->build_rows(ctx0, *sw, ids);
+        }
+    }
+    return ggml_get_rows(ctx0, w, ids);
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(
@@ -1867,15 +1880,35 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    // a weight the converter would have re-tiled (llama-solos.h): the activation is permuted around the product. A
+    // LoRA delta is in llama.cpp's own (converted) order: it reads the input as given and adds after the re-tiling.
+    const int solos_gdn = solos ? solos->gdn_of(w) : 0;
+    ggml_tensor * cur_lora = cur;
+    if (solos_gdn) {
+        cur = solos->gdn_in(ctx0, cur, solos_gdn);
+    }
+    const llama_solos_weight * sw = solos ? solos->find(w) : nullptr;
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    ggml_tensor * res;
+    if (sw) {
+        // a SOLOS weight: computed from its packed bytes
+        res = solos->build_mm(ctx0, *sw, cur);
+    } else {
+        // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+        ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+        res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
+
+        prec_policy.apply(res, w);
     }
 
-    prec_policy.apply(res, w);
+    if (solos_gdn) {
+        res = solos->gdn_out(ctx0, res, solos_gdn);
+    }
+    cur = cur_lora;
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -1941,23 +1974,32 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           ggml_tensor * slots,
                  bool   cached) const {
-    ggml_tensor * w_s = get_weight_scale(w);
-    ggml_tensor * x_s = get_input_scale(w);
-    // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+    const llama_solos_weight * sw = solos ? solos->find(w) : nullptr;
+    ggml_tensor * res;
+    if (sw) {
+        // a layer's experts in SOLOS codec groups, from their packed bytes (a group the MoE cache holds reads its
+        // device copy: llama-solos-cache.h); a LoRA on the experts adds below as for any expert weight
+        GGML_ASSERT(slots == nullptr);
+        res = solos->build_mm_id(ctx0, *sw, cur, ids, sched, gf);
+    } else {
+        ggml_tensor * w_s = get_weight_scale(w);
+        ggml_tensor * x_s = get_input_scale(w);
+        // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+        ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+        // the experts in the MoE cache are selected by their slots
+        res = slots == nullptr ?
+            ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+            ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
+                w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
+                x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
+
+        // after the NVFP4 default, so that the policy can request a higher precision
+        prec_policy.apply(res, w);
     }
-
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2819,13 +2861,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        embd0 = build_get_rows(tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
         embd1 = inp->embd;
 
         if (has_mixed) {
-            embd2 = ggml_get_rows(ctx0, tok_embd, inp->mixed_tokens);
+            embd2 = build_get_rows(tok_embd, inp->mixed_tokens);
             ggml_build_forward_order(gf, embd2);
         }
     }
