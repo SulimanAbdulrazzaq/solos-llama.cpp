@@ -1,9 +1,8 @@
 # SOLOS fork of llama.cpp
 
-This fork runs **SOLOS GGUF files**: models compressed by SOLOS, a sub-3-bit compressor that mixes codecs inside one
-model (EXL3 trellis tiles and others) under a whole-model bit budget. A SOLOS GGUF keeps every tile in its stored,
-compressed form; this fork computes with the tiles packed (the weights are decoded in registers, never expanded in
-memory). Mainline llama.cpp cannot load these files.
+This fork runs **SOLOS GGUF files**: sub-3-bit and 2-bit models made with SOLOS, a post-training quantization tool.
+A SOLOS GGUF keeps every tile in its stored, compressed form; this fork computes with the tiles packed (the weights
+are decoded in registers, never expanded in memory). Mainline llama.cpp cannot load these files.
 
 Base: llama.cpp [`3cadf644`](https://github.com/ggml-org/llama.cpp/commit/3cadf644b73227331a55bd80b0959ca6a13fc775)
 (master of 2026-11-28). Everything else in this tree is upstream llama.cpp, unchanged except for the hooks the SOLOS
