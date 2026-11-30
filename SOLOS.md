@@ -45,6 +45,19 @@ the Releases page.
 
 `--jinja` is needed for chat with models whose template llama.cpp reads through Jinja (Inkling 2 Mini is one).
 
+### With a draft model (DFlash2)
+
+llama.cpp's speculative decoding works with a SOLOS file. Off by default; add the draft model and its type:
+
+```bash
+./build/bin/llama-server -m MODEL.solos.gguf -md DRAFT.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 -ngl 99 -ngld 99 --jinja
+```
+
+A DFlash draft has no token embeddings or output head of its own and borrows the target's; this fork reads them from
+their packed form. Checked on CPU with Inkling 2 Mini at 2.43 BPW and the community DFlash2 draft: the answers are
+identical with and without the draft (greedy). Not yet run on a GPU, and no speed is claimed: on a CPU a draft step
+checks several tokens at once, so it is faster on code and slower on plain text.
+
 ## Backends
 
 | Backend | State |
