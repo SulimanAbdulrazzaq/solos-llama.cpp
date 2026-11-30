@@ -47,7 +47,8 @@ the Releases page.
 
 ### With a draft model (DFlash2)
 
-llama.cpp's speculative decoding works with a SOLOS file. Off by default; add the draft model and its type:
+llama.cpp's speculative decoding works with a SOLOS file when built from this branch (the prebuilt packages of release
+`solos-b1` do not have it yet). Off by default; add the draft model and its type:
 
 ```bash
 ./build/bin/llama-server -m MODEL.solos.gguf -md DRAFT.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 -ngl 99 -ngld 99 --jinja
