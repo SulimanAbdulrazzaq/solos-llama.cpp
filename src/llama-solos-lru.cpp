@@ -95,8 +95,8 @@ llama_solos_lru * llama_solos_lru_create(const llama_model & model, const std::v
         }
         for (size_t i = 0; i < w.units.size(); ++i) {
             const llama_solos_unit & u = w.units[i];
-            if (u.params.mode == GGML_SOLOS_FTRELLIS || u.params.n_tiles < 2) {
-                continue;   // two nodes per group / nothing to choose among: not banked
+            if (u.params.mode == GGML_SOLOS_FTRELLIS || u.params.n_tiles < 2 || u.sub >= 0) {
+                continue;   // two nodes per group / nothing to choose among / an exl3_parts group: not banked
             }
             bool host = solos_lru_host(u.scales) && solos_lru_host(u.extra);
             size_t bytes = u.scales ? ggml_nbytes(u.scales) : 0;
@@ -189,9 +189,10 @@ llama_solos_lru * llama_solos_lru_create(const llama_model & model, const std::v
         auto pit = part_index.find(key);
         if (pit == part_index.end()) {
             ggml_tensor * stored_map = c.part == 0 ? c.w->map : c.w->part_maps[c.part - 1];
-            if (stored_map == nullptr || !solos_lru_host(stored_map) || stored_map->type != GGML_TYPE_I32 || stored_map->ne[0] != 2) {
-                continue;   // the stored map is not readable on the host: this part is not banked
+            if (stored_map == nullptr || stored_map->type != GGML_TYPE_I32 || stored_map->ne[0] != 2) {
+                continue;   // no (group, slot) map: this part is not banked
             }
+            // its values are read wherever it is (an exl3_parts group the cache placed first moved it to the device)
             lru_part p;
             p.backend = c.backend;
             p.stored.resize((size_t) ggml_nelements(stored_map));

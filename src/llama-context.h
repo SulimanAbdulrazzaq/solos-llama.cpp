@@ -87,6 +87,7 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
@@ -251,6 +252,9 @@ private:
 
     void output_reorder();
 
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
@@ -386,6 +390,9 @@ private:
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
+
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
@@ -499,6 +506,7 @@ private:
 
     // true after the SOLOS check passes on a reserved graph: no SOLOS tensor is read outside a SOLOS operation
     bool solos_verified = false;
+    bool solos_other_verified = false;   // [solos] a draft against its SOLOS target (ctx_other)
 
     // the per-expert LRU MoE cache of a SOLOS model (LLAMA_SOLOS_MOE_LRU=1), freed with the context
     struct llama_solos_lru * solos_lru = nullptr;

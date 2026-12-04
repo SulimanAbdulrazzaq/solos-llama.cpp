@@ -6,9 +6,9 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    10
+#define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    3 // SOLOS: three operations added after mainline's (ggml-solos.h)
+#define RPC_PROTO_PATCH_VERSION    1 // SOLOS: three operations added after mainline's (ggml-solos.h)
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");

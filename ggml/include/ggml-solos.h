@@ -40,10 +40,30 @@ enum ggml_solos_mode {
                                      // payload[2] = A's scales f16 (suh rank, svh out); scales = B's f16 (suh in, svh rank).
                                      // No graph node has this mode: the graph runs it as TWO TRELLIS nodes, y = A (B x)
                                      // (ggml_solos_ftrellis_factor), the rank-wide vector between them an F32 tensor.
+    // Three FILE modes made of plain EXL3 matrices (2026-12-04). No graph node has modes 11 or 12: the loader turns a
+    // tile into one TRELLIS unit per stored matrix plus index tensors (llama-solos.cpp), so every product is a TRELLIS
+    // node. Slots: `weight` = matrix 0's trellis, `solos.t<g>` = matrix g's, `solos.s<g>` = matrix g's f16 scales.
+    GGML_SOLOS_TRELLIS_ROWS   = 11,  // exl3_rows: the weight's rows in G groups (stored order), each an EXL3 matrix,
+                                     // then `solos.pos` = the stored position of every row (u16 / u32; absent: none).
+                                     // p0 = G, p1 = position bytes (0, 2, 4), p2 = codebook of group g at bits 2g
+    GGML_SOLOS_TRELLIS_PARTS  = 12,  // exl3_parts: kept rows (p0 bit 8 = 0) or columns (= 1) in parts, each an EXL3
+                                     // matrix; `solos.index` = the row / column of W of every stored unit (u16 / u32);
+                                     // every other row / column of W is zero. p0 = parts | axis << 8, p1 = index bytes,
+                                     // p2 = codebooks as for 11
+    GGML_SOLOS_TRELLIS_TABLE  = 13,  // exl3_table: a lookup table in up to 8 classes by row usage, class c's rows an EXL3
+                                     // matrix coded in chunks (`solos.s<c>` = its chunks' suh, then its svh), then
+                                     // `solos.map` = the class of every row (u8). File: p0 = classes, p1 = chunk rows,
+                                     // p2 = codebooks as for 11. A GRAPH node of this mode is one class, lookups only:
+                                     // out = the class's stored rows, p0 = 2 K, p1 = codebook | class << 4 | (chunk / 128)
+                                     // << 8, p2 = the table's rows; payload[0] = the class's trellis, [1] = the row map
+                                     // (u8, p2 bytes), [2] = the rank index (u32 [8, ceil(p2 / GGML_SOLOS_RANK_WINDOW)]:
+                                     // the rows of each class before each window); scales = the class's suh then svh
     GGML_SOLOS_REFERENCE      = 250, // no packed kernel: refused, or decoded once at load under the reference flag
 };
 
 #define GGML_SOLOS_MAX_PAYLOAD 4
+#define GGML_SOLOS_RANK_WINDOW 1024   // GGML_SOLOS_TRELLIS_TABLE: rows a rank-index entry spans
+#define GGML_SOLOS_MAX_PARTS   8      // modes 11 to 13: the most EXL3 matrices one tile holds
 
 // Stored in the node's op_params (16 x int32).
 struct ggml_solos_params {
@@ -136,6 +156,15 @@ GGML_API bool ggml_solos_mode_is_row(int mode);          // one row decodes on i
 GGML_API int ggml_solos_mixed_classes(const struct ggml_solos_tile * t, int bits[3], int64_t rows[3], int64_t first[3]);
 GGML_API int ggml_solos_mixed_classes_of(int64_t out, int32_t p0, int32_t p1, int32_t p2, int bits[3], int64_t rows[3],
                                          int64_t first[3]);
+
+// GGML_SOLOS_TRELLIS: row r of W (out x in), `in` floats, from its 128-row block (EXL3's output rotation spans it);
+// r < 0 gives a zero row. GGML_SOLOS_TRELLIS_TABLE (a graph node's tile): table row r if its class is the node's, else
+// zeros. The two lookups GGML_OP_SOLOS_GET_ROWS runs for EXL3 (a token embedding, an n-gram table).
+GGML_API void ggml_solos_trellis_decode_row(const struct ggml_solos_tile * t, int64_t r, float * dst);
+GGML_API void ggml_solos_table_decode_row(const struct ggml_solos_tile * t, int64_t r, float * dst);
+// GGML_SOLOS_TRELLIS_TABLE: the rank index of a row map (`rows` bytes, one class each) into `rank` (u32 [8, windows])
+GGML_API void ggml_solos_table_rank(const uint8_t * map, int64_t rows, uint32_t * rank);
+GGML_API int64_t ggml_solos_table_windows(int64_t rows);
 
 // GGML_SOLOS_FTRELLIS: one factor of a Factored Trellis tile as a GGML_SOLOS_TRELLIS tile (which = 0: B, rank x in;
 // which = 1: A, out x rank), from the tile's parameters (or a tile view; the params form leaves the operands unset).

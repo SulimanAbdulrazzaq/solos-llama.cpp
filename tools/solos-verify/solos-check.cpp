@@ -141,6 +141,10 @@ bool check_fused_table(checker & c, const std::string & name, const llama_solos_
     return c.report.table_errors == errors_before;
 }
 
+// the logical shape of a unit: an exl3_parts expert part stands for its whole group's weight
+int64_t unit_out(const llama_solos_unit & u) { return u.sub < 0 || u.sub_cols ? u.params.out : u.n_full; }
+int64_t unit_in(const llama_solos_unit & u)  { return u.sub < 0 || !u.sub_cols ? u.params.in : u.n_full; }
+
 bool check_expert_table(checker & c, const std::string & name, const llama_solos_weight & w) {
     const int errors_before = c.report.table_errors;
     if (w.map == nullptr || w.map->type != GGML_TYPE_I32 || w.map->ne[0] != 2) {
@@ -151,9 +155,10 @@ bool check_expert_table(checker & c, const std::string & name, const llama_solos
     std::map<int, int> routed;
     for (const auto & u : w.units) {
         by_group[u.params.group] = &u;
-        if (u.params.in != w.units.front().params.in || u.params.out != w.units.front().params.out) {
-            table_error(c, name, "group %d is %d x %d, group %d is %d x %d", u.params.group, u.params.out, u.params.in,
-                w.units.front().params.group, w.units.front().params.out, w.units.front().params.in);
+        const auto & f = w.units.front();
+        if (unit_in(u) != unit_in(f) || unit_out(u) != unit_out(f)) {
+            table_error(c, name, "group %d is %lld x %lld, group %d is %lld x %lld", u.params.group, (long long) unit_out(u),
+                (long long) unit_in(u), f.params.group, (long long) unit_out(f), (long long) unit_in(f));
         }
     }
     const int32_t * map = (const int32_t *) host_bytes(c, w.map);
@@ -248,6 +253,11 @@ int64_t dense_block_rows(const ggml_solos_tile & tile) {
 // Rows [r0, r0 + n) of the dense weight, w[(r - r0) * in + j], with the arithmetic of ggml_solos_decode_dense
 // operation for operation (the reference decoders ggml_solos_decode_row and ggml_solos_exl3_tile, the same
 // butterflies, the same products): the bits are those of the whole decode.
+// Rows [r0, r0 + n) (whole 128-row blocks) of an EXL3 matrix whose trellis has tn_count tile columns, with the input
+// scales `suh` (in values) and the output scales svh[r] (f16 at svh + 2 r): ggml_solos_decode_dense's arithmetic.
+void dense_exl3_rows(const uint16_t * trellis, int64_t tn_count, int64_t in, int k2, int codebook, const uint8_t * suh,
+        const uint8_t * svh, int64_t r0, int64_t n, float * w);
+
 void dense_rows(const ggml_solos_tile & tile, int64_t r0, int64_t n, float * w) {
     const int64_t in = tile.in;
     if (tile.mode != GGML_SOLOS_TRELLIS) {
@@ -256,13 +266,18 @@ void dense_rows(const ggml_solos_tile & tile, int64_t r0, int64_t n, float * w) 
         }
         return;
     }
-    const int64_t tk_count = in / 16, tn_count = tile.out / 16;
-    const int64_t words = 8 * (int64_t) tile.p0;
-    const uint16_t * trellis = (const uint16_t *) tile.payload[0];
+    dense_exl3_rows((const uint16_t *) tile.payload[0], tile.out / 16, in, tile.p0, tile.p1, tile.scales,
+        tile.scales + 2 * in, r0, n, w);
+}
+
+void dense_exl3_rows(const uint16_t * trellis, int64_t tn_count, int64_t in, int k2, int codebook, const uint8_t * suh,
+        const uint8_t * svh, int64_t r0, int64_t n, float * w) {
+    const int64_t tk_count = in / 16;
+    const int64_t words = 8 * (int64_t) k2;
     float values[256];
     for (int64_t tk = 0; tk < tk_count; ++tk) {
         for (int64_t q = 0; q < n / 16; ++q) {
-            ggml_solos_exl3_tile(trellis + (tk * tn_count + r0 / 16 + q) * words, tile.p0, tile.p1, values);
+            ggml_solos_exl3_tile(trellis + (tk * tn_count + r0 / 16 + q) * words, k2, codebook, values);
             for (int r = 0; r < 16; ++r) {
                 for (int c = 0; c < 16; ++c) {
                     w[(q * 16 + c) * in + tk * 16 + r] = values[r * 16 + c];
@@ -281,9 +296,9 @@ void dense_rows(const ggml_solos_tile & tile, int64_t r0, int64_t n, float * w) 
         }
     }
     for (int64_t i = 0; i < n; ++i) {
-        const float svh = f16_at(tile.scales, in + r0 + i);
+        const float s_out = f16_at(svh, r0 + i);
         for (int64_t k = 0; k < in; ++k) {
-            w[i * in + k] *= f16_at(tile.scales, k) * svh * (1.0f / 128.0f);
+            w[i * in + k] *= f16_at(suh, k) * s_out * (1.0f / 128.0f);
         }
     }
 }
@@ -459,9 +474,52 @@ bool check_matrix(checker & c, const std::string & name, const llama_solos_weigh
     return true;
 }
 
+// expert slot `slot` of an exl3_parts group (the parts sharing `first`'s base): its parts' dense products placed by
+// the group's gathers (the loader made them from the stored index)
+bool add_parts_product(checker & c, const std::string & name, const llama_solos_weight & w, const llama_solos_unit & first,
+        int64_t expert, int64_t slot, const float * x, int64_t n_cols, double * want, int64_t want_stride) {
+    const int64_t in = unit_in(first), out = unit_out(first);
+    if (first.sub_cols) {
+        for (const auto & u : w.units) {
+            if (u.base != first.base || u.sub < 0 || u.part != first.part) {
+                continue;
+            }
+            const int32_t * cols = (const int32_t *) host_bytes(c, u.gather) + expert * u.params.in;
+            std::vector<float> xg((size_t) (u.params.in * n_cols));
+            for (int64_t col = 0; col < n_cols; ++col) {
+                for (int64_t j = 0; j < u.params.in; ++j) {
+                    xg[(size_t) (col * u.params.in + j)] = x[(size_t) (col * in + cols[j])];
+                }
+            }
+            if (!add_dense_product(c, name, u, slot, xg.data(), n_cols, want, want_stride)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    std::vector<double> st((size_t) ((first.kept + 1) * n_cols), 0.0);
+    int64_t row = 0;
+    for (const auto & u : w.units) {
+        if (u.base != first.base || u.sub < 0 || u.part != first.part) {
+            continue;
+        }
+        if (!add_dense_product(c, name, u, slot, x, n_cols, st.data() + row, first.kept + 1)) {
+            return false;
+        }
+        row += u.params.out;
+    }
+    const int32_t * gather = (const int32_t *) host_bytes(c, first.gather) + expert * out;
+    for (int64_t col = 0; col < n_cols; ++col) {
+        for (int64_t i = 0; i < out; ++i) {
+            want[col * want_stride + i] += st[(size_t) (col * (first.kept + 1) + gather[i])];
+        }
+    }
+    return true;
+}
+
 // a layer's experts: every expert routed for every token through build_mm_id (the sum of the codec groups)
 bool check_experts(checker & c, const std::string & name, const llama_solos_weight & w) {
-    const int64_t in = w.units.front().params.in, out = w.units.front().params.out;
+    const int64_t in = unit_in(w.units.front()), out = unit_out(w.units.front());
     const int64_t n_expert = w.map->ne[1];
     const int32_t * map = (const int32_t *) host_bytes(c, w.map);
     const std::vector<float> x = random_input(c, in * N_COLS);
@@ -470,10 +528,13 @@ bool check_experts(checker & c, const std::string & name, const llama_solos_weig
     for (int64_t e = 0; e < n_expert; ++e) {
         const llama_solos_unit * unit = nullptr;
         for (const auto & u : w.units) {
-            unit = u.params.group == map[2 * e] ? &u : unit;
+            unit = u.params.group == map[2 * e] && u.sub <= 0 && unit == nullptr ? &u : unit;
         }
         // column t of expert e is at (t * n_expert + e) * out
-        if (!add_dense_product(c, name, *unit, map[2 * e + 1], x.data(), N_COLS, want.data() + e * out, n_expert * out)) {
+        const bool ok = unit->sub >= 0 ?
+            add_parts_product(c, name, w, *unit, e, map[2 * e + 1], x.data(), N_COLS, want.data() + e * out, n_expert * out) :
+            add_dense_product(c, name, *unit, map[2 * e + 1], x.data(), N_COLS, want.data() + e * out, n_expert * out);
+        if (!ok) {
             table_error(c, name, "mode %s has no dense decoder", ggml_solos_mode_name(unit->params.mode));
             return true;
         }
@@ -493,6 +554,130 @@ bool check_experts(checker & c, const std::string & name, const llama_solos_weig
     }
     compare(c, name, got, want);
     return true;
+}
+
+// ---- the EXL3 file modes 11 to 13: the weight from its matrices and its own index tensors ---------------------------
+
+// lookups of `ids` through build_rows against `want` (one row of in_full floats per id)
+bool check_rows(checker & c, const std::string & name, const llama_solos_weight & w, const std::vector<int32_t> & ids,
+        const std::vector<double> & want) {
+    ggml_context_ptr ctx = graph_context();
+    ggml_tensor * ids_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, (int64_t) ids.size());
+    ggml_set_input(ids_t);
+    ggml_tensor * y = c.model->solos.build_rows(ctx.get(), w, ids_t);
+    std::vector<float> got;
+    if (!run_graph(c, ctx.get(), y, { { ids_t, ids.data() } }, got)) {
+        return false;
+    }
+    compare(c, name + " (row lookup)", got, want);
+    return true;
+}
+
+// one row (stored row s of a TRELLIS unit) through the dense decode of its 128-row block
+void unit_row(checker & c, const llama_solos_unit & u, int64_t s, double * dst) {
+    const ggml_solos_tile tile = tile_view(c, u, 0);
+    std::vector<float> block((size_t) 128 * tile.in);
+    dense_rows(tile, s / 128 * 128, 128, block.data());
+    for (int64_t j = 0; j < tile.in; ++j) {
+        dst[j] = block[(size_t) ((s % 128) * tile.in + j)];
+    }
+}
+
+// an n-gram table (exl3_table): rows of every class through build_rows against each class's dense decode (its
+// chunk's input scales, its own output scale), the class and place of a row from the row map
+bool check_table(checker & c, const std::string & name, const llama_solos_weight & w) {
+    const llama_solos_unit & u0 = w.units.front();
+    const int64_t rows = u0.params.p2, in = w.in_full;
+    const uint8_t * map = host_bytes(c, u0.payload[1]);
+    std::vector<int32_t> ids;
+    std::vector<int64_t> seen(w.units.size(), 0);
+    for (int64_t r = 0; r < rows && ids.size() < 4 * w.units.size(); ++r) {
+        if (seen[map[r]]++ < 2 || r == rows - 1) {
+            ids.push_back((int32_t) r);
+        }
+    }
+    std::vector<double> want;
+    std::vector<float> block((size_t) 128 * in);
+    for (const int32_t r : ids) {
+        const llama_solos_unit & u = w.units[map[r]];
+        int64_t local = 0;
+        for (int64_t i = 0; i < r; ++i) {
+            local += map[i] == map[r];
+        }
+        const ggml_solos_params & p = u.params;
+        const int64_t chunk = (int64_t) ((uint32_t) p.p1 >> 8) * 128, n_chunks = (p.out + chunk - 1) / chunk;
+        const uint8_t * scales = host_bytes(c, u.scales);
+        dense_exl3_rows((const uint16_t *) host_bytes(c, u.payload[0]), p.out / 16, in, p.p0, p.p1 & 0xF,
+            scales + 2 * (local / chunk) * in, scales + 2 * n_chunks * in, local / 128 * 128, 128, block.data());
+        want.insert(want.end(), block.begin() + (local % 128) * in, block.begin() + (local % 128 + 1) * in);
+    }
+    c.report.tiles += w.units.size();
+    return check_rows(c, name, w, ids, want);
+}
+
+// exl3_rows / exl3_parts: y = W x through build_mm against every matrix's dense product placed by the weight's own
+// index (a gathered row, a dropped row's zero, a gathered input); exl3_rows also by row lookups
+bool check_composite(checker & c, const std::string & name, const llama_solos_weight & w) {
+    if (w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+        return check_table(c, name, w);
+    }
+    const int64_t in = w.in_full, out = w.out_full;
+    const std::vector<float> x = random_input(c, in * N_COLS);
+    std::vector<double> want((size_t) out * N_COLS, 0.0);
+    int64_t stored = 0;
+    for (const auto & u : w.units) {
+        stored += u.params.out;
+    }
+    const int32_t * gather = w.out_gather ? (const int32_t *) host_bytes(c, w.out_gather) : nullptr;
+    if (w.cols) {
+        for (const auto & u : w.units) {
+            const int32_t * cols = (const int32_t *) host_bytes(c, u.in_gather);
+            std::vector<float> xg((size_t) u.params.in * N_COLS);
+            for (int64_t col = 0; col < N_COLS; ++col) {
+                for (int64_t j = 0; j < u.params.in; ++j) {
+                    xg[(size_t) (col * u.params.in + j)] = x[(size_t) (col * in + cols[j])];
+                }
+            }
+            if (!add_dense_product(c, name, u, 0, xg.data(), N_COLS, want.data(), out)) {
+                return true;
+            }
+        }
+    } else {
+        std::vector<double> st((size_t) (stored + 1) * N_COLS, 0.0);   // one zero row after the stored ones
+        for (const auto & u : w.units) {
+            if (!add_dense_product(c, name, u, 0, x.data(), N_COLS, st.data() + u.row0, stored + 1)) {
+                return true;
+            }
+        }
+        for (int64_t col = 0; col < N_COLS; ++col) {
+            for (int64_t i = 0; i < out; ++i) {
+                want[(size_t) (col * out + i)] = st[(size_t) (col * (stored + 1) + (gather ? gather[i] : i))];
+            }
+        }
+    }
+    ggml_context_ptr ctx = graph_context();
+    ggml_tensor * x_t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, in, N_COLS);
+    ggml_set_input(x_t);
+    ggml_tensor * y = c.model->solos.build_mm(ctx.get(), w, x_t);
+    std::vector<float> got;
+    if (!run_graph(c, ctx.get(), y, { { x_t, x.data() } }, got)) {
+        return false;
+    }
+    compare(c, name, got, want);
+    if (w.composite != GGML_SOLOS_TRELLIS_ROWS) {
+        return true;
+    }
+    const std::vector<int32_t> ids = { 0, (int32_t) (out / 3), (int32_t) (out / 2), (int32_t) (out - 1) };
+    std::vector<double> rows((size_t) ids.size() * in);
+    for (size_t k = 0; k < ids.size(); ++k) {
+        const int64_t s = gather ? gather[ids[k]] : ids[k];
+        for (const auto & u : w.units) {
+            if (s >= u.row0 && s < u.row0 + u.params.out) {
+                unit_row(c, u, s - u.row0, rows.data() + k * in);
+            }
+        }
+    }
+    return check_rows(c, name, w, ids, rows);
 }
 
 // the token embedding, when it is a SOLOS weight: four rows through build_rows against the decoded rows
@@ -572,6 +757,10 @@ bool check_weight(checker & c, const std::string & name, const llama_solos_weigh
     bool table_ok = true;
     for (const auto & u : w.units) {
         table_ok = check_unit_table(c, name, u) && table_ok;
+    }
+    if (w.composite != 0) {
+        c.report.weights++;
+        return !table_ok || check_composite(c, name, w);
     }
     if (w.kind == llama_solos_weight::EXPERTS) {
         table_ok = check_expert_table(c, name, w) && table_ok;

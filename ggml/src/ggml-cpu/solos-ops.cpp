@@ -490,8 +490,17 @@ void ggml_compute_forward_solos_get_rows(const struct ggml_compute_params * para
     solos_slice(ids->ne[0], params->ith, params->nth, i0, i1);
     for (int64_t i = i0; i < i1; ++i) {
         const int32_t r = *(const int32_t *) ((const char *) ids->data + i * ids->nb[0]);
-        GGML_ASSERT(r >= 0 && r < tile.out);
         float * row = (float *) dst->data + (size_t) i * tile.in;
+        // EXL3 lookups: a negative id (another group's row) or a row of another class decodes to zeros
+        if (tile.mode == GGML_SOLOS_TRELLIS) {
+            ggml_solos_trellis_decode_row(&tile, r, row);
+            continue;
+        }
+        if (tile.mode == GGML_SOLOS_TRELLIS_TABLE) {
+            ggml_solos_table_decode_row(&tile, r, row);
+            continue;
+        }
+        GGML_ASSERT(r >= 0 && r < tile.out);
         if (reference) {
             ggml_solos_decode_row(&tile, r, row);
         } else {

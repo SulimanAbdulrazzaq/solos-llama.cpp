@@ -91,6 +91,9 @@ const char * ggml_solos_mode_name(int mode) {
         case GGML_SOLOS_ROWLUT:         return "ternary (resident)";
         case GGML_SOLOS_MIXED_ROWS:     return "int_rows_mixed";
         case GGML_SOLOS_FTRELLIS:       return "ftrellis";
+        case GGML_SOLOS_TRELLIS_ROWS:   return "exl3_rows";
+        case GGML_SOLOS_TRELLIS_PARTS:  return "exl3_parts";
+        case GGML_SOLOS_TRELLIS_TABLE:  return "exl3_table";
         case GGML_SOLOS_REFERENCE:      return "reference-only";
         default:                        return "unknown";
     }
@@ -193,6 +196,7 @@ static void solos_check_params(const struct ggml_solos_params * p) {
     GGML_ASSERT(p->n_tiles >= 1);
     GGML_ASSERT(p->mode != GGML_SOLOS_TERNARY && p->mode != GGML_SOLOS_REFERENCE);
     GGML_ASSERT(p->mode != GGML_SOLOS_FTRELLIS);   // runs as two TRELLIS nodes (ggml_solos_ftrellis_factor_params)
+    GGML_ASSERT(p->mode != GGML_SOLOS_TRELLIS_ROWS && p->mode != GGML_SOLOS_TRELLIS_PARTS);   // file modes: TRELLIS units
 }
 
 static void solos_set_sources(
@@ -264,7 +268,8 @@ struct ggml_tensor * ggml_solos_get_rows(
         struct ggml_tensor * ids) {
     solos_check_params(params);
     GGML_ASSERT(params->n_tiles == 1);
-    GGML_ASSERT(ggml_solos_mode_is_row(params->mode));
+    GGML_ASSERT(ggml_solos_mode_is_row(params->mode) || params->mode == GGML_SOLOS_TRELLIS ||
+                params->mode == GGML_SOLOS_TRELLIS_TABLE);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     GGML_ASSERT(ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1);
 
@@ -633,6 +638,95 @@ void ggml_solos_trellis_blocks(
     }
 }
 
+// Row r of an EXL3 matrix (out x in) whose 128-row block starts at 16 x 16 tile column tn0: W[r, k] = suh[k] svh[r] / 128
+// (H_in (sum over the block's rows n of H_out[r, n] W_hat[k, n]))[k]. The block's 8 tile columns are decoded once and
+// summed with the Sylvester signs of row r; one input-side transform follows (decode_dense: both transforms on the
+// whole matrix; the same values up to the float32 summation order).
+static void solos_exl3_row(const uint16_t * trellis, int64_t tn_count, int64_t in, int k2, int codebook,
+        const uint8_t * suh, float svh, int64_t r, float * dst) {
+    const int64_t words = 8 * (int64_t) k2;
+    const int64_t b = r / 128;
+    const int j = (int) (r % 128);
+    float tile[256];
+    memset(dst, 0, (size_t) in * sizeof(float));
+    for (int64_t tn = b * 8; tn < b * 8 + 8; ++tn) {
+        float sign[16];
+        for (int c = 0; c < 16; ++c) {
+            const int n = (int) ((tn - b * 8) * 16 + c);
+            unsigned v = (unsigned) (n & j);          // the parity of n & j: the Sylvester sign H[j][n]
+            v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
+            sign[c] = (v & 1u) ? -1.0f : 1.0f;
+        }
+        for (int64_t tk = 0; tk < in / 16; ++tk) {
+            ggml_solos_exl3_tile(trellis + (tk * tn_count + tn) * words, k2, codebook, tile);
+            float * out = dst + tk * 16;
+            for (int rr = 0; rr < 16; ++rr) {
+                const float * row = tile + rr * 16;
+                float acc = 0.0f;
+                for (int c = 0; c < 16; ++c) {
+                    acc += sign[c] * row[c];
+                }
+                out[rr] += acc;
+            }
+        }
+    }
+    for (int64_t k = 0; k < in; k += 128) {
+        solos_fwht128(dst + k, 1);
+    }
+    for (int64_t k = 0; k < in; ++k) {
+        dst[k] *= solos_f16(suh, k) * svh * (1.0f / 128.0f);
+    }
+}
+
+void ggml_solos_trellis_decode_row(const struct ggml_solos_tile * t, int64_t r, float * dst) {
+    GGML_ASSERT(t->mode == GGML_SOLOS_TRELLIS);
+    if (r < 0) {
+        memset(dst, 0, (size_t) t->in * sizeof(float));
+        return;
+    }
+    GGML_ASSERT(r < t->out);
+    solos_exl3_row((const uint16_t *) t->payload[0], t->out / 16, t->in, t->p0, t->p1, t->scales,
+        solos_f16(t->scales, t->in + r), r, dst);
+}
+
+int64_t ggml_solos_table_windows(int64_t rows) {
+    return (rows + GGML_SOLOS_RANK_WINDOW - 1) / GGML_SOLOS_RANK_WINDOW;
+}
+
+void ggml_solos_table_rank(const uint8_t * map, int64_t rows, uint32_t * rank) {
+    uint32_t count[8] = { 0 };
+    for (int64_t w = 0; w < ggml_solos_table_windows(rows); ++w) {
+        memcpy(rank + 8 * w, count, sizeof(count));
+        const int64_t r1 = (w + 1) * GGML_SOLOS_RANK_WINDOW < rows ? (w + 1) * GGML_SOLOS_RANK_WINDOW : rows;
+        for (int64_t r = w * GGML_SOLOS_RANK_WINDOW; r < r1; ++r) {
+            count[map[r] & 7]++;
+        }
+    }
+}
+
+void ggml_solos_table_decode_row(const struct ggml_solos_tile * t, int64_t r, float * dst) {
+    GGML_ASSERT(t->mode == GGML_SOLOS_TRELLIS_TABLE);
+    const int cls = (t->p1 >> 4) & 0xF;
+    const uint8_t * map = t->payload[1];
+    if (r < 0 || r >= t->p2 || map[r] != cls) {
+        memset(dst, 0, (size_t) t->in * sizeof(float));
+        return;
+    }
+    // the row's place among its class's rows: the rows of the class before its window, then those in the window
+    const uint32_t * rank = (const uint32_t *) t->payload[2];
+    const int64_t w0 = (r / GGML_SOLOS_RANK_WINDOW) * GGML_SOLOS_RANK_WINDOW;
+    int64_t local = rank[8 * (r / GGML_SOLOS_RANK_WINDOW) + cls];
+    for (int64_t i = w0; i < r; ++i) {
+        local += map[i] == cls;
+    }
+    GGML_ASSERT(local < t->out);
+    const int64_t chunk = (int64_t) ((uint32_t) t->p1 >> 8) * 128;
+    const int64_t n_chunks = (t->out + chunk - 1) / chunk;
+    const uint8_t * suh = t->scales + (local / chunk) * t->in * (int64_t) sizeof(ggml_fp16_t);
+    const float svh = solos_f16(t->scales, n_chunks * t->in + local);
+    solos_exl3_row((const uint16_t *) t->payload[0], t->out / 16, t->in, t->p0, t->p1 & 0xF, suh, svh, local, dst);
+}
+
 // ---- one tile, one thread ------------------------------------------------------------------------------------------
 
 int64_t ggml_solos_scratch_size(const struct ggml_solos_tile * t, int64_t n_cols) {
@@ -890,6 +984,18 @@ bool ggml_solos_tile_bytes(const struct ggml_solos_params * p, enum ggml_type na
             payload[0] = (in / 16) * (out / 16) * 16 * (int64_t) p->p0;   // 16 K int16 words per 16 x 16 tile, p0 = 2 K
             *scales    = (in + out) * (int64_t) sizeof(ggml_fp16_t);
             return true;
+        case GGML_SOLOS_TRELLIS_TABLE: {
+            // one class of an n-gram table (ggml-solos.h): its trellis, the row map, the rank index; suh chunks + svh
+            const int64_t chunk = (int64_t) ((uint32_t) p->p1 >> 8) * 128;
+            if (p->n_payload != 3 || chunk <= 0 || p->p2 <= 0 || out % 128 != 0 || in % 128 != 0) {
+                return false;
+            }
+            payload[0] = (in / 16) * (out / 16) * 16 * (int64_t) p->p0;
+            payload[1] = p->p2;
+            payload[2] = 8 * ggml_solos_table_windows(p->p2) * (int64_t) sizeof(uint32_t);
+            *scales    = (((out + chunk - 1) / chunk) * in + out) * (int64_t) sizeof(ggml_fp16_t);
+            return true;
+        }
         case GGML_SOLOS_FTRELLIS: {
             // payload[0] = B's trellis, [1] = A's trellis, [2] = A's scales; scales = B's (ggml-solos.h)
             struct ggml_solos_params b, a;

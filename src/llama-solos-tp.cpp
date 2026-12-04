@@ -52,7 +52,7 @@
 #include <regex>
 #include <stdexcept>
 
-enum { SOLOS_TP_HOST = 0, SOLOS_TP_DIRECT = 1, SOLOS_TP_CUT = 2 };
+enum { SOLOS_TP_HOST = 0, SOLOS_TP_DIRECT = 1, SOLOS_TP_CUT = 2, SOLOS_TP_REPLICATED = 3 };
 enum { SOLOS_TP_NONE = -1, SOLOS_TP_COLS = 0, SOLOS_TP_ROWS = 1 };   // a role: the axis of mainline's split
 
 struct llama_solos_tp {
@@ -114,6 +114,8 @@ void llama_solos_tp_begin(llama_solos & solos, llama_model_loader & ml, void * s
             for (const auto & [part, o] : part_out) {
                 out += o;
             }
+        } else if (w.composite != 0) {
+            out = w.out_full;   // EXL3 matrices with an index: the weight's own shape, not the stored rows
         } else {
             for (const auto & u : w.units) {
                 out += u.params.out;
@@ -123,7 +125,7 @@ void llama_solos_tp_begin(llama_solos & solos, llama_model_loader & ml, void * s
             (u0.base + ".weight").c_str() : w.handle.c_str());
         ggml_tensor t = {};
         t.type  = stored != nullptr ? stored->type : GGML_TYPE_F32;
-        t.ne[0] = u0.params.in;
+        t.ne[0] = w.composite != 0 ? w.in_full : u0.params.in;
         t.ne[1] = out;
         t.ne[2] = n_expert;
         t.ne[3] = 1;
@@ -301,6 +303,75 @@ static bool solos_tp_cut_unit(llama_solos_unit & u, int axis, const std::vector<
 static int solos_tp_route_of(const llama_model_loader & ml, const llama_solos & solos, const std::string & name,
         ggml_backend_dev_t meta_dev);
 
+// ---- REPLICATED: the new forms, whole on every card ------------------------------------------------------------------
+//
+// A tile of EXL3 matrices with an index (exl3_rows, exl3_parts) or the block codec's experts cannot be cut by cards
+// (the index gathers across the matrices), so every card holds it whole (MIRRORED) and computes it whole:
+//   - q / k / v / gate / up (rows): the gather of the matrices' rows uses an index split across the cards by mainline's
+//     shares, so each card keeps its own rows and the result has mainline's state (the meta backend's get_rows rule);
+//   - a block that must run whole (solos_tp_mirror_block): every weight of the layer's MLP or experts is MIRRORED, its
+//     input and result whole on every card, as a block on the host would be, computed on the cards;
+//   - anything else (attn_output in a new form: its input is split by heads): on the host, with the reason logged.
+
+static bool solos_tp_has_parts(const llama_solos_weight & w) {
+    for (const auto & u : w.units) {
+        if (u.sub >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The layer's MLP (or experts) runs whole on every card when its down projection needs a whole input (a tile of EXL3
+// matrices with an index) or any of its weights holds the block codec's experts (their gathers span the whole
+// result). Only when every weight of the block is a SOLOS weight: a mainline weight there is split by the meta backend.
+static bool solos_tp_mirror_block(const llama_model_loader & ml, const llama_solos & solos, const std::string & name) {
+    if (name.find(".ffn_") == std::string::npos) {
+        return false;
+    }
+    const std::string prefix = solos_tp_prefix(name);
+    const std::string exps = name.find("_exps") != std::string::npos ? "_exps" : "";
+    bool whole = false;
+    for (const char * part : { "ffn_gate", "ffn_up", "ffn_gate_up", "ffn_down" }) {
+        const std::string n = prefix + part + exps + ".weight";
+        const auto it = solos.weights.find(n);
+        if (it == solos.weights.end()) {
+            if (ml.get_tensor_meta(n.c_str()) != nullptr) {
+                return false;   // a mainline weight of the block
+            }
+            continue;
+        }
+        const bool down = strcmp(part, "ffn_down") == 0;
+        whole = whole || solos_tp_has_parts(it->second) || (down && it->second.composite != 0);
+    }
+    return whole;
+}
+
+static int solos_tp_decide_replicated(const llama_model_loader & ml, const llama_solos & solos, const std::string & name,
+        ggml_backend_dev_t meta_dev, int role, std::string & why) {
+    llama_solos_weight & w = const_cast<llama_solos_weight &>(solos.weights.at(name));
+    for (const auto & u : w.units) {
+        if (u.file_mode == GGML_SOLOS_REFERENCE) {
+            why = "a reference-flag tile";
+            return SOLOS_TP_HOST;
+        }
+        if (!llama_solos_dev_runs_unit(meta_dev, w, u, GGML_TYPE_COUNT)) {
+            why = format("the cards do not run its %s tiles", ggml_solos_mode_name(u.params.mode));
+            return SOLOS_TP_HOST;
+        }
+    }
+    if (solos_tp_mirror_block(ml, solos, name)) {
+        w.tp_rows_out = false;
+        return SOLOS_TP_REPLICATED;   // the block runs whole on every card
+    }
+    if (role != SOLOS_TP_ROWS || w.composite == 0 || w.cols || w.kind == llama_solos_weight::EXPERTS) {
+        why = "its input is split by heads or columns and its matrices cannot be cut";
+        return SOLOS_TP_HOST;
+    }
+    w.tp_rows_out = true;   // each card's gather keeps its own rows of the result
+    return SOLOS_TP_REPLICATED;
+}
+
 static int solos_tp_decide(const llama_model_loader & ml, const llama_solos & solos, const std::string & name,
         ggml_backend_dev_t meta_dev, std::string & why) {
     llama_solos_tp & tp = *solos.tp;
@@ -315,8 +386,11 @@ static int solos_tp_decide(const llama_model_loader & ml, const llama_solos & so
         why = "mainline does not split this name by rows or input columns";
         return SOLOS_TP_HOST;
     }
-    if (w.kind == llama_solos_weight::FUSED || w.n_parts != 1 || w.units.empty() || solos.gdn_by_name.count(name) ||
-            solos.dups.count(name) || solos.row_cut.count(name)) {
+    // the new forms (EXL3 matrices with an index, the block codec's experts) and the weights of a block that must run
+    // whole: held whole on every card (solos_tp_decide_replicated)
+    const bool replicated = w.composite != 0 || solos_tp_has_parts(w) || solos_tp_mirror_block(ml, solos, name);
+    if ((!replicated && (w.kind == llama_solos_weight::FUSED || w.n_parts != 1)) || w.units.empty() ||
+            solos.gdn_by_name.count(name) || solos.dups.count(name) || solos.row_cut.count(name)) {
         why = "fused members, a fused expert weight, a re-tiled or a duplicated weight";
         return SOLOS_TP_HOST;
     }
@@ -348,6 +422,9 @@ static int solos_tp_decide(const llama_model_loader & ml, const llama_solos & so
         return SOLOS_TP_HOST;
     }
     tp.main[name] = main;
+    if (replicated) {
+        return solos_tp_decide_replicated(ml, solos, name, meta_dev, role, why);
+    }
     std::vector<int64_t> ne(n_dev);
     for (size_t j = 0; j < n_dev; ++j) {
         ne[j] = solos_tp_share(main, n_dev, j);
@@ -440,6 +517,7 @@ ggml_backend_buffer_type_t llama_solos_tp_select(const llama_model_loader & ml, 
     solos.tp->meta_buft = meta_buft;
     switch (solos_tp_route_of(ml, solos, name, meta_dev)) {
         case SOLOS_TP_DIRECT: return meta_buft;
+        case SOLOS_TP_REPLICATED: return meta_buft;                    // whole on every card
         case SOLOS_TP_CUT:    return ggml_backend_cpu_buffer_type();   // the handle on the host; the cards' tiles below
         default:              return nullptr;
     }
@@ -495,6 +573,31 @@ void llama_solos_tp_register(llama_solos & solos) {
         const llama_solos_weight & w = solos.weights.at(name);
         const ggml_backend_meta_split_state main = tp.main.at(name);
         const bool rows = solos_tp_role(name) == SOLOS_TP_ROWS;
+        if (route == SOLOS_TP_REPLICATED) {
+            // every tensor whole on every card; the gather index split by mainline's rows when the result is split
+            tp.state[w.handle] = SOLOS_TP_MIRRORED;
+            for (const auto & u : w.units) {
+                for (const ggml_tensor * t : u.payload) {
+                    put(t, SOLOS_TP_MIRRORED);
+                }
+                put(u.scales, SOLOS_TP_MIRRORED);
+                put(u.extra, SOLOS_TP_MIRRORED);
+                put(u.in_gather, SOLOS_TP_MIRRORED);
+                put(u.gather, SOLOS_TP_MIRRORED);
+            }
+            for (const ggml_tensor * m : w.part_maps) {
+                put(m, SOLOS_TP_MIRRORED);
+            }
+            if (w.out_gather != nullptr) {
+                ggml_backend_meta_split_state s = SOLOS_TP_MIRRORED;
+                if (w.tp_rows_out) {
+                    s = main;                               // [in, out]: rows on axis 1
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_0;     // the index [out]: the same rows on axis 0
+                }
+                put(w.out_gather, s);
+            }
+            continue;
+        }
         if (route == SOLOS_TP_DIRECT) {
             // the handle: the first unit's codes (a single weight whose stored primary is the handle), else replicated
             const bool handle_is_codes = w.kind == llama_solos_weight::SINGLE && w.units.front().payload[0] == nullptr;

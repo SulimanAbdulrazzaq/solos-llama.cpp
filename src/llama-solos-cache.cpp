@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 static bool solos_cache_is_gpu(ggml_backend_dev_t dev) {
@@ -36,7 +37,8 @@ static std::vector<ggml_tensor *> solos_cache_unit_tensors(const llama_solos_uni
     return out;
 }
 
-size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t budget, bool no_alloc) {
+size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t budget, bool no_alloc,
+        bool parts_only) {
     // the registry is the model's: the groups placed here serve every context made from it, so it is written once
     llama_solos & solos = const_cast<llama_solos &>(model.solos);
     if (!solos.active || solos.moe_cache_done) {
@@ -48,8 +50,18 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
         size_t               unit;
         ggml_backend_dev_t   dev;
     };
+    // a candidate: one codec group, or the parts of one exl3_parts group with their gathers (they move together)
+    struct cand {
+        llama_solos_weight * w;
+        std::vector<size_t>  units;
+        ggml_backend_dev_t   dev;
+        size_t               bytes;
+        bool                 runs;
+        bool                 parts;
+    };
     std::vector<pick> picks;
-    size_t used = 0, n_host = 0;
+    std::vector<cand> cands;
+    size_t used = 0, n_host = 0, n_picked = 0, host_bytes = 0, parts_bytes = 0;
 
     // the expert weights in layer order (the registry is a hash map)
     std::map<std::pair<int, std::string>, llama_solos_weight *> ordered;
@@ -71,31 +83,66 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
         if (!solos_cache_is_gpu(dev) || !has_backend) {
             continue;   // the layer is assigned to the host (no device to cache on), as mainline skips such a layer
         }
+        std::set<std::pair<std::string, int>> seen;
         for (size_t i = 0; i < w->units.size(); ++i) {
             const llama_solos_unit & u = w->units[i];
-            const auto tensors = solos_cache_unit_tensors(u);
+            cand c = { w, { i }, dev, 0, true, u.sub >= 0 };
+            if (c.parts) {
+                // an exl3_parts group: every part of the group (same tile, same row part) and their gathers
+                if (!seen.insert({ u.base, u.part }).second) {
+                    continue;
+                }
+                c.units.clear();
+                for (size_t k = 0; k < w->units.size(); ++k) {
+                    if (w->units[k].sub >= 0 && w->units[k].base == u.base && w->units[k].part == u.part) {
+                        c.units.push_back(k);
+                    }
+                }
+            }
             bool host = true;
-            size_t bytes = 0;
-            for (const ggml_tensor * t : tensors) {
-                host  = host && solos_cache_on_host(t);
-                bytes += ggml_nbytes(t);
+            for (size_t k : c.units) {
+                const llama_solos_unit & v = w->units[k];
+                auto tensors = solos_cache_unit_tensors(v);
+                if (v.gather != nullptr) {
+                    tensors.push_back(v.gather);
+                }
+                for (const ggml_tensor * t : tensors) {
+                    host     = host && solos_cache_on_host(t);
+                    c.bytes += ggml_nbytes(t);
+                }
+                const ggml_type native = v.params.mode == GGML_SOLOS_NATIVE && v.payload[0] ? v.payload[0]->type : GGML_TYPE_COUNT;
+                c.runs = c.runs && llama_solos_dev_runs_unit(dev, *w, v, native);
             }
             if (!host) {
                 continue;   // already on a device
             }
-            n_host++;
-            const ggml_type native = u.params.mode == GGML_SOLOS_NATIVE && u.payload[0] ? u.payload[0]->type : GGML_TYPE_COUNT;
-            if (!llama_solos_dev_runs_unit(dev, *w, u, native) || used + bytes > budget) {
-                continue;   // the device cannot run it, or the budget is spent: computed on the host
-            }
-            used += bytes;
-            picks.push_back({ w, i, dev });
+            host_bytes  += c.bytes;
+            parts_bytes += c.parts ? c.bytes : 0;
+            cands.push_back(std::move(c));
+        }
+    }
+    // parts_only (the LRU runs for the other groups): the block codec's groups get their share of the budget by bytes
+    if (parts_only && host_bytes > 0) {
+        budget = (size_t) ((double) budget * (double) parts_bytes / (double) host_bytes);
+    }
+    for (const auto & c : cands) {
+        if (parts_only && !c.parts) {
+            continue;
+        }
+        n_host++;
+        if (!c.runs || used + c.bytes > budget) {
+            continue;   // the device cannot run it, or the budget is spent: computed on the host
+        }
+        used += c.bytes;
+        n_picked++;
+        for (size_t k : c.units) {
+            picks.push_back({ c.w, k, c.dev });
         }
     }
 
     LLAMA_LOG_INFO("%s: SOLOS MoE cache: %zu of %zu host expert group(s) fit the budget of %.2f MiB (%.2f MiB used); "
         "they stay on their layer's device for the model's life (no eviction, --moe-cache-cpu-share is not used)\n",
-        __func__, picks.size(), n_host, budget / 1024.0 / 1024.0, used / 1024.0 / 1024.0);
+        __func__, n_picked, n_host, budget / 1024.0 / 1024.0, used / 1024.0 / 1024.0);
     if (no_alloc || picks.empty()) {
         return used;   // the memory-fit pass: counted, nothing placed (a later context places the groups)
     }
@@ -141,6 +188,7 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
     };
 
     std::map<llama_solos_weight *, ggml_backend_dev_t> maps_to_move;
+    std::set<const ggml_tensor *> gathers;   // index tensors: read by get_rows, so registered as aux, not owned
     for (const auto & p : picks) {
         llama_solos_unit & u = p.w->units[p.unit];
         for (int i = 0; i < GGML_SOLOS_MAX_PAYLOAD; ++i) {
@@ -148,6 +196,10 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
         }
         u.scales = copy_of(u.scales, p.dev);
         u.extra  = copy_of(u.extra, p.dev);
+        if (u.gather != nullptr) {
+            u.gather = copy_of(u.gather, p.dev);   // an exl3_parts group's gather, beside its parts
+            gathers.insert(u.gather);
+        }
         maps_to_move[p.w] = p.dev;
     }
     // a device node reads its expert map on its own device (ggml_cuda_solos_supports_op); a group left on the host
@@ -174,7 +226,11 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
         solos.memory[buft]   += ggml_backend_buffer_get_size(buf);
         solos.resident_bytes += ggml_backend_buffer_get_size(buf);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            solos.owned.insert(t);   // read only by SOLOS operations, like the originals
+            if (gathers.count(t)) {
+                solos.aux.insert(t);     // an index any operation may read, like the original
+            } else {
+                solos.owned.insert(t);   // read only by SOLOS operations, like the originals
+            }
         }
         LLAMA_LOG_INFO("%s: %12s SOLOS MoE cache buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft),
             ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
@@ -183,6 +239,6 @@ size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_b
         ggml_backend_tensor_copy(job.src, job.dst);
     }
 
-    solos.moe_cache_done = true;
+    solos.moe_cache_done = !parts_only;   // parts_only: the LRU takes the other groups; a fallback may still run
     return used;
 }

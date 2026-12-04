@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 
 // the file format this build reads (solos.format_version)
@@ -21,8 +22,10 @@ static const uint32_t LLAMA_SOLOS_FORMAT_VERSION = 1;
 // build_get_rows, the graph verifier passes and the logits match the dense reference (docs: llama_solos/README.md)
 // inkling2_loop (2026-11-21, at pin e6d624b9): a tiny checkpoint in the real naming through the converter, the core run
 // 3 times on the same tiles, against the converter's own GGUF (tools/llama_solos_check.py inkling)
+// qwen4exp (2026-12-04, at pin 72a780e6): a tiny checkpoint in Qwen4-35B-A3B's naming through the converter, the
+// n-gram table, the embedding, the head and the MTP block included (tools/llama_solos_check.py qwen4)
 static const char * const LLAMA_SOLOS_VERIFIED_ARCHS[] = { "llama", "qwen3", "qwen3moe", "olmoe", "qwen35", "qwen35moe",
-                                                           "inkling2_loop" };
+                                                           "inkling2_loop", "qwen4exp" };
 
 // writer flags of solos.tile.flags (solos/export/gguf_solos_layout.py)
 static const int SOLOS_FLAG_TIED     = 1 << 10;
@@ -277,6 +280,73 @@ static void solos_reference_decode(llama_solos & solos, llama_model_loader & ml,
 
 // ---- 1. hyperparameters --------------------------------------------------------------------------------------------------
 
+// ---- the EXL3 file modes 11 to 13 (exl3_rows, exl3_parts, exl3_table): one unit per stored EXL3 matrix -------------
+
+static bool solos_is_composite(int mode) {
+    return mode == GGML_SOLOS_TRELLIS_ROWS || mode == GGML_SOLOS_TRELLIS_PARTS || mode == GGML_SOLOS_TRELLIS_TABLE;
+}
+
+// A tile of mode 11 to 13 as the weight `w`: one unit per stored matrix, its shape from its trellis tensor (I16
+// (16 K, rows / 16, in / 16), EXL3's layout), its codebook from the tile table. The index tensors are made in
+// llama_solos_load_tensors and filled in llama_solos_finish.
+static void solos_expand_composite(llama_model_loader & ml, const solos_tile_rec & t, llama_solos_weight & w) {
+    const bool parts = t.mode == GGML_SOLOS_TRELLIS_PARTS;
+    const bool table = t.mode == GGML_SOLOS_TRELLIS_TABLE;
+    const int  n     = parts ? (t.p0 & 0xFF) : t.p0;
+    w.cols      = parts && ((t.p0 >> 8) & 1) != 0;
+    if (n < 1 || n > GGML_SOLOS_MAX_PARTS || t.out <= 0 || t.in <= 0 || (table && (t.p1 <= 0 || t.p1 % 128 != 0)) ||
+            (!table && t.p1 != 0 && t.p1 != 2 && t.p1 != 4)) {
+        throw std::runtime_error(format("SOLOS: tile '%s' (%s) has the parameters %d, %d, %d: no such tile",
+            t.base.c_str(), ggml_solos_mode_name(t.mode), t.p0, t.p1, t.p2));
+    }
+    w.kind      = table ? llama_solos_weight::SINGLE : llama_solos_weight::FUSED;
+    w.composite = t.mode;
+    w.out_full  = t.out;
+    w.in_full   = t.in;
+    w.handle    = t.base + ".weight";
+    int64_t rows = 0, cols = 0;
+    for (int g = 0; g < n; ++g) {
+        const std::string name = g == 0 ? t.base + ".weight" : t.base + format(".solos.t%d", g);
+        const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+        if (meta == nullptr || meta->type != GGML_TYPE_I16 || meta->ne[0] % 8 != 0 || meta->ne[0] < 16 || meta->ne[0] > 128) {
+            throw std::runtime_error(format("SOLOS: tile '%s': '%s' is not an EXL3 trellis (I16, 16 K words a tile)",
+                t.base.c_str(), name.c_str()));
+        }
+        llama_solos_unit u;
+        u.base      = t.base;
+        u.pname     = name;
+        u.sname     = t.base + format(".solos.s%d", g);
+        u.row0      = (uint32_t) rows;
+        u.file_mode = table ? GGML_SOLOS_TRELLIS_TABLE : GGML_SOLOS_TRELLIS;
+        ggml_solos_params & p = u.params;
+        p.mode    = u.file_mode;
+        p.out     = (int32_t) (meta->ne[1] * 16);
+        p.in      = (int32_t) (meta->ne[2] * 16);
+        p.p0      = (int32_t) (meta->ne[0] / 8);                 // 2 K
+        p.p1      = (t.p2 >> (2 * g)) & 3;                      // the codebook
+        p.group   = 0;
+        p.n_tiles = 1;
+        if (table) {
+            p.p1 |= g << 4 | (t.p1 / 128) << 8;
+            p.p2  = (int32_t) t.out;
+        }
+        if ((w.cols ? p.out != t.out : p.in != t.in) || p.out % 128 != 0 || p.in % 128 != 0) {
+            throw std::runtime_error(format("SOLOS: tile '%s' (%lld x %lld): matrix %d is %d x %d", t.base.c_str(),
+                (long long) t.out, (long long) t.in, g, p.out, p.in));
+        }
+        rows += p.out;
+        cols += p.in;
+        w.units.push_back(std::move(u));
+    }
+    const bool fits = t.mode == GGML_SOLOS_TRELLIS_ROWS ? (rows >= t.out && rows < t.out + 128) :
+                      table ? (rows >= t.out && rows < t.out + 128 * (int64_t) n) :
+                      w.cols ? cols <= t.in : rows <= t.out;
+    if (!fits) {
+        throw std::runtime_error(format("SOLOS: tile '%s' (%s, %lld x %lld): its matrices hold %lld rows, %lld columns",
+            t.base.c_str(), ggml_solos_mode_name(t.mode), (long long) t.out, (long long) t.in, (long long) rows, (long long) cols));
+    }
+}
+
 void llama_solos_load_hparams(llama_solos & solos, llama_model_loader & ml, const std::string & arch_name) {
     const gguf_context * meta = ml.metadata;
     const int version_key = gguf_find_key(meta, "solos.format_version");
@@ -387,6 +457,12 @@ void llama_solos_load_hparams(llama_solos & solos, llama_model_loader & ml, cons
                 }
                 continue;
             }
+            for (const auto & t : tiles) {
+                if (solos_is_composite(t.mode) && t.mode != GGML_SOLOS_TRELLIS_PARTS) {   // experts: the block codec's form only
+                    throw std::runtime_error(format("SOLOS: '%s': experts of the %s form have no runtime", w.name.c_str(),
+                        ggml_solos_mode_name(t.mode)));
+                }
+            }
             w.kind    = llama_solos_weight::EXPERTS;
             w.handle  = parent + ".solos.map";
             w.n_parts = (int) by_part.size();
@@ -400,6 +476,28 @@ void llama_solos_load_hparams(llama_solos & solos, llama_model_loader & ml, cons
                         throw std::runtime_error(format("SOLOS: the experts of '%s' (rows from %u) have different output sizes", w.name.c_str(), row0));
                     }
                     part_out = t.out;
+                    if (t.mode == GGML_SOLOS_TRELLIS_PARTS) {
+                        // a codec group of experts in the block codec's form: one stacked TRELLIS unit per part
+                        llama_solos_weight one;
+                        solos_expand_composite(ml, t, one);
+                        int64_t kept = 0;
+                        for (const auto & sub : one.units) {
+                            kept += one.cols ? sub.params.in : sub.params.out;
+                        }
+                        for (size_t k = 0; k < one.units.size(); ++k) {
+                            llama_solos_unit u = one.units[k];
+                            u.part = part;
+                            u.row0 = row0;
+                            u.sub = (int) k;
+                            u.sub_cols = one.cols;
+                            u.n_full = one.cols ? t.in : t.out;
+                            u.kept = kept;
+                            u.params.group = j;
+                            u.params.n_tiles = (int32_t) members.size();
+                            w.units.push_back(std::move(u));
+                        }
+                        continue;
+                    }
                     llama_solos_unit u;
                     u.base = t.base;
                     u.file_mode = t.mode;
@@ -418,6 +516,8 @@ void llama_solos_load_hparams(llama_solos & solos, llama_model_loader & ml, cons
                 next_row = row0 + (uint32_t) part_out;
                 ++part;
             }
+        } else if (tiles.size() == 1 && solos_is_composite(tiles.front().mode)) {
+            solos_expand_composite(ml, tiles.front(), w);
         } else {
             if (tiles.size() == 1 && tiles.front().mode == GGML_SOLOS_NATIVE) {
                 continue;   // an fp or i-quant tile: a mainline tensor with the logical shape
@@ -472,6 +572,91 @@ static const ggml_tensor * solos_meta(llama_model_loader & ml, const std::string
     return t;
 }
 
+// ---- --lazy-mode: a table read from the file on demand ------------------------------------------------------------
+
+static const size_t SOLOS_LAZY_AUTO_BYTES = 4ull * 1024 * 1024 * 1024;   // mainline's --lazy-mode auto threshold
+
+// the bytes of every tensor of the file that belongs to the weight's tiles (`<base>.weight`, `<base>.solos.*`)
+static size_t solos_weight_file_bytes(const llama_model_loader & ml, const llama_solos_weight & w) {
+    std::unordered_set<std::string> bases;
+    for (const auto & u : w.units) {
+        bases.insert(u.base + ".");
+    }
+    size_t bytes = 0;
+    for (const auto & [name, weight] : ml.weights_map) {
+        for (const auto & base : bases) {
+            if (name.compare(0, base.size(), base) == 0) {
+                bytes += ggml_nbytes(weight.tensor);
+                break;
+            }
+        }
+    }
+    return bytes;
+}
+
+bool llama_solos_table_lazy(const llama_model_loader & ml, const std::string & name) {
+    if (ml.solos == nullptr || ml.lazy.mode == LLAMA_LAZY_MODE_OFF) {
+        return false;
+    }
+    const auto it = ml.solos->weights.find(name);
+    if (it == ml.solos->weights.end() || it->second.kind == llama_solos_weight::EXPERTS) {
+        return false;
+    }
+    const size_t bytes = solos_weight_file_bytes(ml, it->second);
+    if (ml.lazy.mode != LLAMA_LAZY_MODE_ON && bytes <= SOLOS_LAZY_AUTO_BYTES) {
+        return false;
+    }
+    if (!llama_mmap::SUPPORTED) {
+        LLAMA_LOG_WARN("%s: mmap is not available, so the SOLOS table %s (%zu MiB) is loaded into RAM in full\n",
+            __func__, name.c_str(), bytes / 1024 / 1024);
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: SOLOS table %s (%zu MiB) is read from the file on demand (--lazy-mode)\n", __func__,
+        name.c_str(), bytes / 1024 / 1024);
+    return true;
+}
+
+// The handle of a lazy table was given to llama's lazy reader when the architecture created it (llama-model-loader.cpp);
+// its other tensors (the other classes' trellis, the scales, the row map) are given to it here, before the files are
+// mapped, so they are mapped with it: not read at load, not mlocked (llama_solos_finish maps them)
+static void solos_lazy_tables(const llama_solos & solos, llama_model_loader & ml, const llama_solos::pending & load) {
+    std::unordered_set<std::string> lazy_names;
+    for (const auto & [key, ctx_ptr] : ml.ctx_map) {
+        if (!key.lazy || !ctx_ptr) {
+            continue;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+            lazy_names.insert(ggml_get_name(t));
+        }
+    }
+    for (const auto & [name, w] : solos.weights) {
+        if (!lazy_names.count(name)) {
+            continue;
+        }
+        std::unordered_set<const ggml_tensor *> mine;
+        for (const auto & u : w.units) {
+            for (const ggml_tensor * t : u.payload) {
+                if (t != nullptr) {
+                    mine.insert(t);
+                }
+            }
+            if (u.scales != nullptr) {
+                mine.insert(u.scales);
+            }
+        }
+        std::unordered_set<std::string> added;
+        for (const auto & job : load.reads) {
+            if (!mine.count(job.dst) || !added.insert(job.name).second) {
+                continue;
+            }
+            const auto mode = ml.lazy.mode;
+            ml.lazy.mode = LLAMA_LAZY_MODE_ON;   // the whole table was decided on (llama_solos_table_lazy)
+            ml.lazy.add(ggml_get_name(job.dst), job.dst, ml.no_alloc ? nullptr : &ml.require_weight(job.name.c_str()));
+            ml.lazy.mode = mode;
+        }
+    }
+}
+
 void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
     if (!solos.active) {
         return;
@@ -515,6 +700,26 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
     // -sm row: the weights the loader chose to cut become one row shard per device (llama-solos-split.cpp)
     for (const auto & name : solos.row_cut) {
         llama_solos_make_shards(solos.weights.at(name), solos);
+    }
+    // LLAMA_SOLOS_ROW_SHARDS_TEST=N: a CPU check of that cut, never for a run. Every tile of EXL3 matrices with an
+    // index (modes 11, 12) is cut as -sm row cuts it, in N equal shares, every shard on the host
+    if (const char * env = std::getenv("LLAMA_SOLOS_ROW_SHARDS_TEST"); env != nullptr && std::atoi(env) >= 2 &&
+            solos.row_split.empty()) {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        for (int i = 0; i < std::atoi(env); ++i) {
+            solos.row_split.emplace_back(cpu, 1.0f / (float) std::atoi(env));
+        }
+        size_t n_cut = 0;
+        for (auto & [name, w] : solos.weights) {
+            if ((w.composite == GGML_SOLOS_TRELLIS_ROWS || w.composite == GGML_SOLOS_TRELLIS_PARTS) &&
+                    w.kind != llama_solos_weight::EXPERTS && !solos.dups.count(name)) {
+                llama_solos_make_shards(w, solos);
+                n_cut++;
+            }
+        }
+        solos.row_split.clear();
+        LLAMA_LOG_WARN("%s: LLAMA_SOLOS_ROW_SHARDS_TEST=%s: %zu weight(s) of EXL3 matrices cut into row shards on the "
+            "host (a check, not a run)\n", __func__, env, n_cut);
     }
     // the codebook a unit reads (nl4: one for the file; trellis@1: one per shared resource)
     auto plan_extra = [&](llama_solos_unit & u) {
@@ -561,12 +766,14 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
             const int64_t   bs   = (int64_t) ggml_type_size(type), blck = ggml_blck_size(type);
             ggml_tensor * t = type == native && i == 0 ? ggml_new_tensor_2d(ctx, native, p.in, p.out) :
                 want[i] % bs == 0 ? ggml_new_tensor_1d(ctx, type, want[i] / bs * blck) : ggml_new_tensor_1d(ctx, GGML_TYPE_I8, want[i]);
-            ggml_format_name(t, "%s.solos.rs%lld.%d", u.base.c_str(), (long long) u.shard_r0, (int) i);
+            // one EXL3 matrix of a tile of mode 11 or 12 names its shards after its own tensor (unique in the tile)
+            ggml_format_name(t, "%s.solos.rs%lld.%d", (u.pname.empty() ? u.base : u.pname).c_str(), (long long) u.shard_r0, (int) i);
             u.payload[i] = t;
         }
-        if (ml.get_tensor_meta((u.base + ".solos.scales").c_str()) != nullptr) {
+        const std::string sname = llama_solos_scales_name(u);
+        if (ml.get_tensor_meta(sname.c_str()) != nullptr) {
             u.scales = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, want_scales);
-            ggml_format_name(u.scales, "%s.solos.rs%lld.s", u.base.c_str(), (long long) u.shard_r0);
+            ggml_format_name(u.scales, "%s.solos.rs%lld.s", (u.pname.empty() ? u.base : u.pname).c_str(), (long long) u.shard_r0);
             p.has_scales = 1;
         }
         plan_extra(u);
@@ -574,7 +781,7 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
             load.claimed.insert(name);
         }
         if (p.has_scales) {
-            load.claimed.insert(u.base + ".solos.scales");
+            load.claimed.insert(sname);
         }
         load.shards.push_back(&u);
     };
@@ -635,8 +842,10 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
                 solos_reference_plan(load, ml, u, stacked);
                 continue;
             }
-            const std::string primary = u.base + ".weight";
-            const std::string handle_payload = (!stacked && &u == &w.units.front() && w.handle == primary) ? primary : "";
+            const std::string primary = u.pname.empty() ? u.base + ".weight" : u.pname;
+            const std::string scales_name = u.sname.empty() ? u.base + ".solos.scales" : u.sname;
+            // a matrix placed on its own device (-sm row, modes 11 and 12) reads its own copy, never the host handle
+            const std::string handle_payload = (!stacked && u.buft == nullptr && &u == &w.units.front() && w.handle == primary) ? primary : "";
             auto take_unless_handle = [&](const std::string & tensor) -> ggml_tensor * {
                 return tensor == handle_payload ? nullptr : take(tensor);   // the handle is resolved in finish
             };
@@ -646,9 +855,9 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
             p.has_scales = 0;
             p.has_extra  = 0;
 
-            const bool has_scales_tensor = ml.get_tensor_meta((u.base + ".solos.scales").c_str()) != nullptr;
+            const bool has_scales_tensor = ml.get_tensor_meta(scales_name.c_str()) != nullptr;
             if (has_scales_tensor) {
-                u.scales = take(u.base + ".solos.scales");
+                u.scales = take(scales_name);
                 p.has_scales = 1;
             }
 
@@ -659,6 +868,30 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
                 case GGML_SOLOS_TRELLIS:
                     u.payload[0] = take_unless_handle(primary);
                     break;
+                case GGML_SOLOS_TRELLIS_TABLE: {
+                    // one class of an n-gram table: its trellis, the table's row map (one tensor for every class) and the
+                    // rank index made from it in finish (ggml-solos.h)
+                    u.payload[0] = take_unless_handle(primary);
+                    ggml_tensor * map = nullptr, * rank = nullptr;
+                    for (const auto & other : w.units) {
+                        if (&other != &u && other.payload[1] != nullptr) {
+                            map  = other.payload[1];
+                            rank = other.payload[2];
+                        }
+                    }
+                    if (map == nullptr) {
+                        map  = take(u.base + ".solos.map");
+                        rank = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8 * ggml_solos_table_windows(p.p2));
+                        ggml_format_name(rank, "%s.solos.rt.rank", u.base.c_str());
+                        if (ggml_nbytes(map) != (size_t) p.p2) {
+                            throw std::runtime_error(format("SOLOS: '%s.solos.map' holds %zu bytes for a table of %d rows",
+                                u.base.c_str(), ggml_nbytes(map), p.p2));
+                        }
+                    }
+                    u.payload[1] = map;
+                    u.payload[2] = rank;
+                    p.n_payload  = 3;
+                } break;
                 case GGML_SOLOS_CODEBOOK:
                     u.payload[0] = take_unless_handle(primary);
                     if (load.nl4_tensor == nullptr) {
@@ -743,6 +976,53 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
                     throw std::runtime_error(format("SOLOS: tile '%s' has the unknown mode %d", u.base.c_str(), u.file_mode));
             }
         }
+        if (w.kind == llama_solos_weight::EXPERTS) {
+            // the gathers of exl3_parts expert groups (filled in finish from each group's index and the map)
+            const int64_t n_expert = solos_meta(ml, w.handle)->ne[1];
+            for (auto & u : w.units) {
+                if (u.sub < 0 || (!u.sub_cols && u.sub != 0)) {
+                    continue;
+                }
+                u.gather = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, u.sub_cols ? u.params.in : u.n_full, n_expert);
+                ggml_format_name(u.gather, "%s.solos.rt.gather%d", u.base.c_str(), u.sub);
+                solos.aux.insert(u.gather);
+            }
+            load.claimed.insert(w.units.front().base + ".solos.index");
+            for (const auto & u : w.units) {
+                load.claimed.insert(u.base + ".solos.index");
+            }
+        }
+        if (w.composite == GGML_SOLOS_TRELLIS_ROWS || w.composite == GGML_SOLOS_TRELLIS_PARTS) {
+            // the index tensors of an exl3_rows / exl3_parts tile, filled in finish from `solos.pos` / `solos.index`
+            int64_t stored = 0;
+            for (const auto & u : w.units) {
+                stored += u.params.out;
+            }
+            auto index = [&](int64_t n, const std::string & what) {
+                ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+                ggml_format_name(t, "%s.solos.rt.%s", w.units.front().base.c_str(), what.c_str());
+                solos.aux.insert(t);
+                return t;
+            };
+            const std::string base = w.units.front().base;
+            const bool has_pos = ml.get_tensor_meta((base + ".solos.pos").c_str()) != nullptr;
+            if (w.composite == GGML_SOLOS_TRELLIS_PARTS && w.cols) {
+                for (size_t g = 0; g < w.units.size(); ++g) {
+                    w.units[g].in_gather = index(w.units[g].params.in, format("in%zu", g));
+                }
+            } else if (w.composite == GGML_SOLOS_TRELLIS_PARTS || has_pos || stored != w.out_full || w.tp_rows_out) {
+                w.out_gather = index(w.out_full, "out");
+                w.pad_zero   = w.composite == GGML_SOLOS_TRELLIS_PARTS;
+            }
+            if (w.composite == GGML_SOLOS_TRELLIS_ROWS && (w.units.size() > 1 || w.out_gather != nullptr)) {
+                for (size_t g = 0; g < w.units.size(); ++g) {
+                    w.row_local.push_back(index(w.out_full, format("local%zu", g)));
+                }
+            }
+            for (const char * slot : { ".solos.pos", ".solos.index" }) {
+                load.claimed.insert(base + slot);
+            }
+        }
         for (int k = 1; k < w.n_parts; ++k) {
             // the map of part k of a fused expert weight (part 0's is the handle)
             w.part_maps.push_back(take(w.name.substr(0, w.name.size() - 7) + format(".p%d.solos.map", k)));
@@ -758,6 +1038,7 @@ void llama_solos_load_tensors(llama_solos & solos, llama_model_loader & ml) {
 
     // every tensor created above follows its weight's handle to that handle's buffer type
     llama_solos_place(solos, ml, ctx, load.place);
+    solos_lazy_tables(solos, ml, load);   // --lazy-mode: every tensor of a table read lazily joins its handle
     llama_solos_tp_register(solos);   // -sm tensor: the split state of every SOLOS tensor on the meta device
 
     // every other SOLOS tensor of the file (shared resources, dictionaries, the sentinel, ...) is accounted for here:
@@ -861,6 +1142,280 @@ static void solos_transcode_ternary(llama_model_loader & ml, const llama_solos::
     stage.commit();
 }
 
+// The index tensors of a tile of file mode 11 to 13 (llama_solos_load_tensors made them): the gathers of exl3_rows /
+// exl3_parts from `solos.pos` / `solos.index`, the rank index of an n-gram table from its row map. A stored index that
+// names a row twice or out of range stops the load.
+// The gathers of exl3_parts expert groups: from the group's stacked index (`<base>.solos.index`, [kept, n_tiles]) and
+// the map (expert -> group, slot). An expert of another group reads the zero row (rows) or column 0 (columns): its
+// product is zero there anyway (ggml-solos.h, SOLOS_MUL_MAT_ID).
+static void solos_fill_expert_gathers(llama_model_loader & ml, const llama_solos_weight & w) {
+    std::map<int, std::vector<int32_t>> maps;   // by row part (a fused expert weight's parts have their own maps)
+    for (const auto & u : w.units) {
+        if (u.gather == nullptr) {
+            continue;
+        }
+        std::vector<int32_t> & map = maps[u.part];
+        if (map.empty()) {
+            const auto bytes = solos_read_all(ml, u.part == 0 ? w.handle : w.name.substr(0, w.name.size() - 7) +
+                format(".p%d.solos.map", u.part));
+            map.assign((const int32_t *) bytes.data(), (const int32_t *) (bytes.data() + bytes.size()));
+        }
+        const int64_t n_expert = (int64_t) map.size() / 2, n_tiles = u.params.n_tiles;
+        const std::string iname = u.base + ".solos.index";
+        const std::vector<uint8_t> bytes = solos_read_all(ml, iname);
+        const bool narrow = solos_meta(ml, iname)->type == GGML_TYPE_I16;
+        auto index = [&](int64_t slot, int64_t j) -> int64_t {
+            const size_t at = (size_t) (slot * u.kept + j);
+            return narrow ? ((const uint16_t *) bytes.data())[at] : ((const uint32_t *) bytes.data())[at];
+        };
+        if ((int64_t) bytes.size() != n_tiles * u.kept * (narrow ? 2 : 4)) {
+            throw std::runtime_error(format("SOLOS: '%s' holds %zu bytes for %lld experts of %lld kept units",
+                iname.c_str(), bytes.size(), (long long) n_tiles, (long long) u.kept));
+        }
+        int64_t c0 = 0;   // columns: the first stored unit of this part
+        for (const auto & v : w.units) {
+            if (v.base == u.base && v.sub >= 0 && v.sub < u.sub) {
+                c0 += v.params.in;
+            }
+        }
+        const int64_t width = u.gather->ne[0];
+        std::vector<int32_t> table((size_t) (width * n_expert), u.sub_cols ? 0 : (int32_t) u.kept);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (map[2 * e] != u.params.group) {
+                continue;
+            }
+            const int64_t slot = map[2 * e + 1];
+            for (int64_t j = 0; j < (u.sub_cols ? width : u.kept); ++j) {
+                const int64_t v = index(slot, u.sub_cols ? c0 + j : j);
+                if (v < 0 || v >= u.n_full) {
+                    throw std::runtime_error(format("SOLOS: '%s' names unit %lld of %lld", iname.c_str(), (long long) v,
+                        (long long) u.n_full));
+                }
+                if (u.sub_cols) {
+                    table[(size_t) (e * width + j)] = (int32_t) v;
+                } else {
+                    table[(size_t) (e * width + v)] = (int32_t) j;
+                }
+            }
+        }
+        llama_solos_staging stage(u.gather);
+        memcpy(stage.data(), table.data(), ggml_nbytes(u.gather));
+        stage.commit();
+    }
+}
+
+static void solos_fill_composite(llama_model_loader & ml, const llama_solos_weight & w) {
+    if (w.kind == llama_solos_weight::EXPERTS) {
+        solos_fill_expert_gathers(ml, w);
+        return;
+    }
+    if (w.composite == 0) {
+        return;
+    }
+    const std::string base = w.units.front().base;
+    auto put = [](ggml_tensor * t, const void * src) {
+        llama_solos_staging stage(t);
+        memcpy(stage.data(), src, ggml_nbytes(t));
+        stage.commit();
+    };
+    if (w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+        const llama_solos_unit & u0 = w.units.front();
+        const std::vector<uint8_t> map = solos_read_all(ml, base + ".solos.map");
+        std::vector<uint32_t> rank((size_t) (8 * ggml_solos_table_windows((int64_t) map.size())));
+        ggml_solos_table_rank(map.data(), (int64_t) map.size(), rank.data());
+        int64_t count[8] = { 0 };
+        for (const uint8_t c : map) {
+            if (c >= w.units.size()) {
+                throw std::runtime_error(format("SOLOS: '%s': the row map names class %d of %zu", base.c_str(), c, w.units.size()));
+            }
+            count[c]++;
+        }
+        for (size_t c = 0; c < 8; ++c) {
+            const int64_t held = c < w.units.size() ? w.units[c].params.out : 0;
+            if (count[c] > held || (c < w.units.size() && count[c] + 128 <= held)) {
+                throw std::runtime_error(format("SOLOS: '%s': the row map gives class %zu %lld rows, its matrix stores %lld",
+                    base.c_str(), c, (long long) count[c], (long long) held));
+            }
+        }
+        put(u0.payload[2], rank.data());
+        return;
+    }
+    const bool rows_form = w.composite == GGML_SOLOS_TRELLIS_ROWS;
+    const std::string iname = base + (rows_form ? ".solos.pos" : ".solos.index");
+    std::vector<int64_t> idx;
+    if (const ggml_tensor * meta = ml.get_tensor_meta(iname.c_str())) {
+        const std::vector<uint8_t> bytes = solos_read_all(ml, iname);
+        const size_t width = meta->type == GGML_TYPE_I16 ? 2 : 4;
+        idx.resize(bytes.size() / width);
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = width == 2 ? (int64_t) ((const uint16_t *) bytes.data())[i] : (int64_t) ((const uint32_t *) bytes.data())[i];
+        }
+    }
+    int64_t stored = 0;
+    for (size_t g = 0; g < w.units.size(); ++g) {
+        // by columns, the row shards of one matrix (-sm row) read the same columns: counted once
+        const bool next_matrix = g == 0 || w.units[g].pname != w.units[g - 1].pname;
+        stored += w.cols ? (next_matrix ? w.units[g].params.in : 0) : w.units[g].params.out;
+    }
+    auto fail = [&](const char * why) {
+        throw std::runtime_error(format("SOLOS: '%s' (%s): %s", base.c_str(), ggml_solos_mode_name(w.composite), why));
+    };
+    if (rows_form) {
+        if (idx.empty()) {
+            for (int64_t i = 0; i < w.out_full; ++i) {
+                idx.push_back(i);
+            }
+        }
+        if ((int64_t) idx.size() != w.out_full) {
+            fail("the stored positions are not one a row");
+        }
+        std::vector<bool> seen((size_t) stored, false);
+        for (const int64_t v : idx) {
+            if (v < 0 || v >= stored || seen[(size_t) v]) {
+                fail("the stored positions are not distinct stored rows");
+            }
+            seen[(size_t) v] = true;
+        }
+        std::vector<int32_t> out(idx.begin(), idx.end());
+        if (w.out_gather) {
+            put(w.out_gather, out.data());
+        }
+        for (size_t g = 0; g < w.row_local.size(); ++g) {
+            const int64_t r0 = w.units[g].row0, r1 = r0 + w.units[g].params.out;
+            std::vector<int32_t> local((size_t) w.out_full);
+            for (int64_t t = 0; t < w.out_full; ++t) {
+                local[(size_t) t] = idx[(size_t) t] >= r0 && idx[(size_t) t] < r1 ? (int32_t) (idx[(size_t) t] - r0) : -1;
+            }
+            put(w.row_local[g], local.data());
+        }
+        return;
+    }
+    // exl3_parts: idx[j] = the row (or the column) of W that stored unit j is
+    const int64_t full = w.cols ? w.in_full : w.out_full;
+    if ((int64_t) idx.size() != stored) {
+        fail("the kept index does not name every stored unit");
+    }
+    std::vector<int32_t> inverse((size_t) full, (int32_t) stored);   // a unit not stored: the appended zero row
+    for (int64_t j = 0; j < stored; ++j) {
+        if (idx[(size_t) j] < 0 || idx[(size_t) j] >= full || inverse[(size_t) idx[(size_t) j]] != stored) {
+            fail("the kept index names a unit twice or out of range");
+        }
+        inverse[(size_t) idx[(size_t) j]] = (int32_t) j;
+    }
+    if (!w.cols) {
+        put(w.out_gather, inverse.data());
+        return;
+    }
+    int64_t c0 = 0;
+    for (size_t g = 0; g < w.units.size(); ++g) {
+        const llama_solos_unit & u = w.units[g];
+        if (g > 0 && u.pname != w.units[g - 1].pname) {
+            c0 += w.units[g - 1].params.in;   // the next matrix (a matrix's row shards share its columns)
+        }
+        std::vector<int32_t> cols(idx.begin() + c0, idx.begin() + c0 + u.params.in);
+        put(u.in_gather, cols.data());
+    }
+}
+
+// ---- llama_prefetch_rows on a lazy table ---------------------------------------------------------------------------
+
+static std::mutex g_solos_prefetch_mutex;
+static std::unordered_map<const ggml_tensor *, const llama_solos_weight *> g_solos_prefetch;   // handle -> its table
+
+static void solos_register_prefetch(llama_solos & solos, const llama_model_loader & ml) {
+    if (ml.no_alloc || !ml.lazy.any()) {
+        return;
+    }
+    std::vector<const ggml_tensor *> handles;
+    {
+        std::lock_guard<std::mutex> lock(g_solos_prefetch_mutex);
+        for (const auto & [t, w] : solos.by_tensor) {
+            if (w->kind != llama_solos_weight::EXPERTS && ml.lazy.has(t)) {
+                g_solos_prefetch[t] = w;
+                handles.push_back(t);
+            }
+        }
+    }
+    if (!handles.empty()) {
+        solos.prefetch_reg = std::shared_ptr<void>(nullptr, [handles](void *) {
+            std::lock_guard<std::mutex> lock(g_solos_prefetch_mutex);
+            for (const ggml_tensor * t : handles) {
+                g_solos_prefetch.erase(t);
+            }
+        });
+    }
+}
+
+static bool solos_on_host(const ggml_tensor * t) {
+    return t != nullptr && t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
+}
+
+bool llama_solos_prefetch_rows(const ggml_tensor * t, const int32_t * rows, size_t n_rows) {
+    const llama_solos_weight * w = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_solos_prefetch_mutex);
+        const auto it = g_solos_prefetch.find(t);
+        if (it == g_solos_prefetch.end()) {
+            return false;
+        }
+        w = it->second;
+    }
+    if (w->composite != GGML_SOLOS_TRELLIS_TABLE) {
+        // another form: mainline's prefetch reads a one-tile row-major handle (a mainline type, integer rows); a
+        // handle of any other shape is not prefetched
+        const llama_solos_unit & u = w->units.front();
+        return !(w->units.size() == 1 && ggml_is_matrix(t) && t->ne[1] == u.params.out);
+    }
+    // an n-gram table (exl3_table): a row is read where ggml_solos_table_decode_row reads it: its class from the row
+    // map, its place in the class from the rank index, then the 8 tile columns of its 128-row block across the input
+    // and its scales (the chunk's input scales, the row's output scale)
+    const llama_solos_unit & u0 = w->units.front();
+    if (!solos_on_host(u0.payload[1]) || !solos_on_host(u0.payload[2])) {
+        return true;
+    }
+    const auto * map  = (const uint8_t *)  u0.payload[1]->data;
+    const auto * rank = (const uint32_t *) u0.payload[2]->data;
+    const int64_t table_rows = u0.params.p2;
+    llama_memory_ranges mr;
+    for (size_t i = 0; i < n_rows; ++i) {
+        const int64_t r = rows[i];
+        if (r < 0 || r >= table_rows || map[r] >= w->units.size()) {
+            continue;
+        }
+        const int cls = map[r];
+        const llama_solos_unit & u = w->units[cls];
+        const ggml_solos_params & p = u.params;
+        if (!solos_on_host(u.payload[0]) || !solos_on_host(u.scales)) {
+            continue;
+        }
+        const int64_t w0 = (r / GGML_SOLOS_RANK_WINDOW) * GGML_SOLOS_RANK_WINDOW;
+        int64_t local = rank[8 * (r / GGML_SOLOS_RANK_WINDOW) + cls];
+        for (int64_t j = w0; j < r; ++j) {
+            local += map[j] == cls;
+        }
+        if (local >= p.out) {
+            continue;
+        }
+        const int64_t words    = 8 * (int64_t) p.p0;
+        const int64_t tn_count = p.out / 16;
+        const int64_t tn0      = (local / 128) * 8;
+        const int64_t n_tn     = std::min<int64_t>(8, tn_count - tn0);
+        const auto * trellis = (const uint16_t *) u.payload[0]->data;
+        for (int64_t tk = 0; tk < p.in / 16; ++tk) {
+            mr.push_back({ trellis + (tk * tn_count + tn0) * words, (size_t) (n_tn * words) * sizeof(uint16_t) });
+        }
+        const int64_t chunk    = (int64_t) ((uint32_t) p.p1 >> 8) * 128;
+        const int64_t n_chunks = (p.out + chunk - 1) / chunk;
+        const auto * scales = (const ggml_fp16_t *) u.scales->data;
+        mr.push_back({ scales + (local / chunk) * p.in, (size_t) p.in * sizeof(ggml_fp16_t) });
+        mr.push_back({ scales + n_chunks * p.in + local, sizeof(ggml_fp16_t) });
+    }
+    if (!mr.empty()) {
+        llama_prefetch(std::move(mr));
+    }
+    return true;
+}
+
 void llama_solos_finish(
         llama_solos & solos,
         llama_model_loader & ml,
@@ -873,12 +1428,16 @@ void llama_solos_finish(
 
     // --mmap: a tensor read as stored into a host buffer points into the mapping instead (as llama's own host weights
     // do); LLAMA_SOLOS_MMAP=0 reads them into owned memory as before
+    // (a table read lazily, --lazy-mode: mapped whatever the load mode says)
     const char * mmap_env = std::getenv("LLAMA_SOLOS_MMAP");
     const bool map_reads = ml.use_mmap && !ml.no_alloc && (mmap_env == nullptr || std::atoi(mmap_env) != 0);
     std::map<uint32_t, std::vector<std::pair<ggml_tensor *, size_t>>> mapped_by_file;   // file -> (tensor, offset)
-    if (map_reads) {
+    if (!ml.no_alloc && (map_reads || ml.lazy.any())) {
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
         for (const auto & job : load.reads) {
+            if (!map_reads && !ml.lazy.has(job.dst)) {
+                continue;
+            }
             const auto it = load.place.buft.find(job.dst);
             const auto * weight = ml.get_weight(job.name.c_str());
             if ((it != load.place.buft.end() && it->second != cpu_buft) || weight == nullptr ||
@@ -911,7 +1470,7 @@ void llama_solos_finish(
             // llama's loader unmaps what no tensor of its own uses once it is done: these ranges are kept
             used.first  = std::min(used.first,  offs);
             used.second = std::max(used.second, offs + ggml_nbytes(t));
-            if (lmlocks != nullptr && idx < lmlocks->size()) {
+            if (lmlocks != nullptr && idx < lmlocks->size() && !ml.lazy.has(t)) {
                 (*lmlocks)[idx]->grow_to(offs + ggml_nbytes(t));   // --mlock: locked with the model's own pages
             }
             mapped_bytes += ggml_nbytes(t);
@@ -964,6 +1523,12 @@ void llama_solos_finish(
             solos_transcode_ternary(ml, job, dicts);
         }
         solos_reference_decode(solos, ml, load);   // [solos-ref]
+        for (const auto & [name, w] : solos.weights) {
+            solos_fill_composite(ml, w);
+        }
+        for (const auto & [name, d] : solos.dups) {
+            solos_fill_composite(ml, d);
+        }
     }
 
     // the handles: the tensors llama's loader created for the SOLOS weights (a tied output head is a second tensor:
@@ -1002,6 +1567,7 @@ void llama_solos_finish(
     for (auto & [name, d] : solos.dups) {
         resolve_handle(name, d, true);
     }
+    solos_register_prefetch(solos, ml);   // --lazy-mode: a lazy table answers llama_prefetch_rows
     for (auto & [w, m] : load.tp_maps) {
         w->map = m;   // -sm tensor: the cut experts read their map on the cards
     }
@@ -1045,7 +1611,9 @@ void llama_solos_finish(
         check_units(d);
     }
     for (ggml_tensor * t = ggml_get_first_tensor(load.ctx); t != nullptr; t = ggml_get_next_tensor(load.ctx, t)) {
-        solos.owned.insert(t);
+        if (!solos.aux.count(t)) {
+            solos.owned.insert(t);   // the index tensors of modes 11 to 13 are read by ggml_get_rows
+        }
     }
 
     // the re-tiled weights: a SOLOS weight through its handle, a mainline-typed tile through its own tensor
@@ -1137,6 +1705,54 @@ ggml_tensor * llama_solos::gdn_out(ggml_context * ctx, ggml_tensor * res, int bi
     return (bits & LLAMA_SOLOS_GDN_ROWS) ? solos_gdn_swap(ctx, res, gdn_head_dim, gdn_v_per_k, gdn_k) : res;
 }
 
+// rows `index` (I32 [n]) of a [S, N] result along its first axis: [n, N]. One column (a decoded token) is a view;
+// more are gathered through the transpose (ggml_get_rows takes rows of the second axis).
+static ggml_tensor * solos_gather_first(ggml_context * ctx, ggml_tensor * a, ggml_tensor * index, bool split = false) {
+    const int64_t n_cols = a->ne[1];
+    if (n_cols == 1 && !split) {   // split (-sm tensor): always the transposed form, whose state the meta backend follows
+        return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, a, 1, a->ne[0]), index), index->ne[0], 1);
+    }
+    ggml_tensor * rows = ggml_get_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, a)), index);   // [N, n]
+    return ggml_cont(ctx, ggml_transpose(ctx, rows));
+}
+
+// y = W x for a tile of file mode 11 or 12 (ggml-solos.h): TRELLIS products, then a gather of the stacked rows
+// (exl3_rows: the stored order back to the weight's; exl3_parts by rows: the dropped rows read a zero row), or
+// (exl3_parts by columns) each part on its own columns of the input, the parts summed
+static ggml_tensor * solos_composite_mm(ggml_context * ctx, const llama_solos_weight & w, ggml_tensor * cur) {
+    const int64_t n_cols = ggml_nelements(cur) / cur->ne[0];
+    ggml_tensor * x = ggml_reshape_2d(ctx, cur, cur->ne[0], n_cols);
+    ggml_tensor * res = nullptr;
+    if (w.cols) {
+        ggml_tensor * xt = n_cols == 1 ? nullptr : ggml_cont(ctx, ggml_transpose(ctx, x));   // [N, in]
+        // -sm row: a matrix is several row shards in a row (same stored tensor): one gathered input, their rows joined
+        for (size_t i = 0; i < w.units.size();) {
+            const llama_solos_unit & u = w.units[i];
+            ggml_tensor * xg = n_cols == 1 ?
+                ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, x, 1, x->ne[0]), u.in_gather), u.params.in, 1) :
+                ggml_cont(ctx, ggml_transpose(ctx, ggml_get_rows(ctx, xt, u.in_gather)));
+            ggml_tensor * part = nullptr;
+            for (; i < w.units.size() && w.units[i].pname == u.pname; ++i) {
+                ggml_tensor * shard = solos_unit_mm(ctx, w.units[i], xg);
+                part = part ? ggml_concat(ctx, part, shard, 0) : shard;
+            }
+            res = res ? ggml_add(ctx, res, part) : part;
+        }
+    } else {
+        for (const auto & u : w.units) {
+            ggml_tensor * part = solos_unit_mm(ctx, u, x);
+            res = res ? ggml_concat(ctx, res, part, 0) : part;
+        }
+        if (w.out_gather != nullptr) {
+            if (w.pad_zero) {
+                res = ggml_pad(ctx, res, 1, 0, 0, 0);
+            }
+            res = solos_gather_first(ctx, res, w.out_gather, w.tp_rows_out);
+        }
+    }
+    return ggml_reshape_4d(ctx, res, w.out_full, cur->ne[1], cur->ne[2], cur->ne[3]);
+}
+
 ggml_tensor * llama_solos::build_mm(ggml_context * ctx, const llama_solos_weight & w, ggml_tensor * cur) const {
     if (w.kind == llama_solos_weight::EXPERTS) {
         throw std::runtime_error(format("SOLOS: '%s' holds experts but the graph uses it as one matrix", w.name.c_str()));
@@ -1144,12 +1760,58 @@ ggml_tensor * llama_solos::build_mm(ggml_context * ctx, const llama_solos_weight
     if (!ggml_is_contiguous(cur)) {
         cur = ggml_cont(ctx, cur);
     }
+    if (w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+        throw std::runtime_error(format("SOLOS: '%s' is an n-gram table: lookups only", w.name.c_str()));
+    }
+    if (w.composite != 0) {
+        return solos_composite_mm(ctx, w, cur);
+    }
     ggml_tensor * res = nullptr;
     for (const auto & u : w.units) {
         ggml_tensor * part = solos_unit_mm(ctx, u, cur);
         res = res ? ggml_concat(ctx, res, part, 0) : part;     // fused members, in row order
     }
     return res;
+}
+
+// A codec group of exl3_parts experts (the block codec's form): its parts as SOLOS_MUL_MAT_ID TRELLIS nodes over the
+// routing, then each routed pair's own gather, picked by its expert id from the group's table: by rows, the stacked
+// parts' rows (a dropped neuron reads the zero row); by columns, each part on its own entries of the pair's input,
+// the parts summed. The result is zero where an expert of another group is routed.
+static ggml_tensor * solos_parts_mm_id(ggml_context * ctx, const llama_solos_weight & w, const llama_solos_unit & first,
+        ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * map) {
+    const int64_t n_used = ids->ne[0], n_tokens = ids->ne[1], pairs = n_used * n_tokens;
+    ggml_tensor * flat_ids = ggml_reshape_1d(ctx, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids), pairs);
+    auto mm = [&](const llama_solos_unit & u, ggml_tensor * x) {
+        return ggml_solos_mul_mat_id(ctx, &u.params, const_cast<ggml_tensor **>(u.payload), u.scales, u.extra, x, ids, map);
+    };
+    ggml_tensor * res = nullptr;
+    if (first.sub_cols) {
+        // the pair's input: [in, n_used or 1, n_tokens] -> one column per pair
+        ggml_tensor * x = cur->ne[1] == n_used ? cur : ggml_repeat_4d(ctx, cur, cur->ne[0], n_used, n_tokens, 1);
+        x = ggml_reshape_3d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), 1, cur->ne[0], pairs);
+        for (const auto & u : w.units) {
+            if (u.base != first.base || u.sub < 0 || u.part != first.part) {
+                continue;
+            }
+            ggml_tensor * idx = ggml_get_rows(ctx, u.gather, flat_ids);                         // [n_p, pairs]
+            ggml_tensor * xp  = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x, idx), u.params.in, n_used, n_tokens);
+            ggml_tensor * part = mm(u, xp);
+            res = res ? ggml_add(ctx, res, part) : part;
+        }
+        return res;
+    }
+    for (const auto & u : w.units) {
+        if (u.base != first.base || u.sub < 0 || u.part != first.part) {
+            continue;
+        }
+        ggml_tensor * part = mm(u, cur);                                                       // [n_p, n_used, n_tokens]
+        res = res ? ggml_concat(ctx, res, part, 0) : part;
+    }
+    res = ggml_pad(ctx, res, 1, 0, 0, 0);                                                      // the zero row
+    ggml_tensor * idx = ggml_get_rows(ctx, first.gather, flat_ids);                            // [n_full, pairs]
+    ggml_tensor * y = ggml_get_rows(ctx, ggml_reshape_3d(ctx, res, 1, first.kept + 1, pairs), idx);
+    return ggml_reshape_3d(ctx, y, first.n_full, n_used, n_tokens);
 }
 
 ggml_tensor * llama_solos::build_mm_id(ggml_context * ctx, const llama_solos_weight & w, ggml_tensor * cur, ggml_tensor * ids,
@@ -1195,6 +1857,13 @@ ggml_tensor * llama_solos::build_mm_id(ggml_context * ctx, const llama_solos_wei
                 sum = sum ? ggml_add(ctx, sum, on_host) : on_host;
                 continue;
             }
+            if (u.sub >= 0) {
+                if (u.sub == 0) {   // the whole exl3_parts group, once, from its first part
+                    ggml_tensor * part = solos_parts_mm_id(ctx, w, u, cur, ids, map);
+                    sum = sum ? ggml_add(ctx, sum, part) : part;
+                }
+                continue;
+            }
             ggml_tensor * part = u.params.mode == GGML_SOLOS_FTRELLIS ? solos_ftrellis_mm(ctx, u, cur, ids, map) :
                 ggml_solos_mul_mat_id(ctx, &u.params, const_cast<ggml_tensor **>(u.payload), u.scales, u.extra, cur, ids, map);
             sum = sum ? ggml_add(ctx, sum, part) : part;       // each group is zero where another group's expert is routed
@@ -1211,6 +1880,34 @@ ggml_tensor * llama_solos::build_mm_id(ggml_context * ctx, const llama_solos_wei
 }
 
 ggml_tensor * llama_solos::build_rows(ggml_context * ctx, const llama_solos_weight & w, ggml_tensor * ids) const {
+    auto lookup = [&](const llama_solos_unit & u, ggml_tensor * rows) {
+        return ggml_solos_get_rows(ctx, &u.params, const_cast<ggml_tensor **>(u.payload), u.scales, u.extra, rows);
+    };
+    if (w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+        // every class reads the ids; a row of another class decodes to zeros there (ggml-solos.h)
+        ggml_tensor * res = nullptr;
+        for (const auto & u : w.units) {
+            ggml_tensor * part = lookup(u, ids);
+            res = res ? ggml_add(ctx, res, part) : part;
+        }
+        return res;
+    }
+    if (w.composite == GGML_SOLOS_TRELLIS_ROWS) {
+        if (w.row_local.empty()) {
+            return lookup(w.units.front(), ids);
+        }
+        // each group decodes the ids that are its rows (row_local: -1 elsewhere, a zero row)
+        ggml_tensor * res = nullptr;
+        for (size_t g = 0; g < w.units.size(); ++g) {
+            ggml_tensor * local = ggml_get_rows(ctx, ggml_reshape_2d(ctx, w.row_local[g], 1, w.out_full), ids);
+            ggml_tensor * part  = lookup(w.units[g], ggml_reshape_1d(ctx, local, ids->ne[0]));
+            res = res ? ggml_add(ctx, res, part) : part;
+        }
+        return res;
+    }
+    if (w.kind == llama_solos_weight::SINGLE && w.units.front().params.mode == GGML_SOLOS_TRELLIS) {
+        return lookup(w.units.front(), ids);     // a plain EXL3 table: a row from its 128-row block
+    }
     if (w.kind != llama_solos_weight::SINGLE || !ggml_solos_mode_is_row(w.units.front().params.mode)) {
         throw std::runtime_error(format("SOLOS: '%s' cannot serve row lookups (its codec does not decode by row)", w.name.c_str()));
     }
@@ -1227,12 +1924,20 @@ bool llama_solos_lora_target(const llama_solos & solos, const std::string & name
     handle = w.handle;
     ne[0] = w.units.front().params.in;
     ne[1] = 0;
+    if (w.composite != 0) {
+        ne[0] = w.in_full;    // a tile of EXL3 matrices: the weight's own shape
+        ne[1] = w.out_full;
+        return true;
+    }
     if (w.kind == llama_solos_weight::EXPERTS) {
-        // each part's rows once (its groups all have the part's output size)
+        // each part's rows once (its groups all have the part's output size); an exl3_parts group stands for its
+        // whole weight (n_full: its rows, or its input columns)
+        const auto & f = w.units.front();
+        ne[0] = f.sub >= 0 && f.sub_cols ? f.n_full : f.params.in;
         for (int k = 0; k < w.n_parts; ++k) {
             for (const auto & u : w.units) {
                 if (u.part == k) {
-                    ne[1] += u.params.out;
+                    ne[1] += u.sub >= 0 && !u.sub_cols ? u.n_full : u.params.out;
                     break;
                 }
             }

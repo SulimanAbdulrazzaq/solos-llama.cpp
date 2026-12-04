@@ -1,5 +1,6 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-solos.h"   // [solos]
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -20,6 +21,9 @@ struct llama_logger_state {
 static llama_logger_state g_logger_state;
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
+    if (llama_solos_prefetch_rows(tensor, rows, n_rows)) {   // [solos] a SOLOS table read lazily
+        return;
+    }
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;
     }

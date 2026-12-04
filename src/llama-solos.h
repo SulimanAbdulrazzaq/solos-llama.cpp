@@ -36,6 +36,20 @@ struct llama_solos_unit {
     std::string   base;            // the prefix of its tensors in the file
     int           file_mode = 0;   // the mode in the file (ternary_dict becomes ROWLUT in memory)
     int           part   = 0;      // EXPERTS: the row part of a fused expert weight (gate, up) it serves
+    // one EXL3 matrix of a tile of a file mode 11 to 13 (ggml-solos.h): its payload and scales tensors in the file
+    // (empty: `<base>.weight`, `<base>.solos.scales`). exl3_parts by columns: in_gather = I32 [in] the input entries
+    // (columns of the weight) this matrix reads
+    std::string   pname;
+    std::string   sname;
+    ggml_tensor * in_gather = nullptr;
+    // EXPERTS: one part of a codec group of exl3_parts experts (`sub` = the part; cols: by columns). gather: by rows,
+    // on the part-0 unit, I32 [n_full, n_expert], row i of expert e = row gather[e][i] of the group's stacked parts
+    // (kept = a zero row); by columns, on every part, I32 [in, n_expert], the input entries the part reads for expert e
+    int           sub      = -1;
+    bool          sub_cols = false;
+    int64_t       n_full   = 0;
+    int64_t       kept     = 0;
+    ggml_tensor * gather   = nullptr;
     // -sm row (llama-solos-split.cpp): a row shard of a stored tile, on its own device. shard_r0: its first row in the
     // stored tile (-1: not a shard); shard_of: the stored tile's parameters; buft: the shard's buffer type
     int64_t                    shard_r0 = -1;
@@ -62,6 +76,20 @@ struct llama_solos_weight {
     // own codec groups and map; part 0's map is `map` (the handle), part k's is `<parent>.p<k>.solos.map`
     int           n_parts = 1;
     std::vector<ggml_tensor *> part_maps;
+    // A tile of file mode 11 to 13 (ggml-solos.h) made of plain EXL3 matrices, one TRELLIS (or table class) unit each
+    // (0: none). out_full x in_full: the weight's own shape. out_gather: I32 [out_full], row i of the result is row
+    // out_gather[i] of the units' stacked rows (pad_zero: one zero row is appended first, for the rows exl3_parts did
+    // not store). row_local (exl3_rows lookups): per group, I32 [out_full], the group's row of token t, or -1. cols:
+    // exl3_parts by columns (the units' products are summed, each on its own gathered input).
+    int           composite = 0;
+    bool          cols      = false;
+    bool          pad_zero  = false;
+    int64_t       out_full  = 0, in_full = 0;
+    ggml_tensor * out_gather = nullptr;
+    std::vector<ggml_tensor *> row_local;
+    // -sm tensor, a weight held whole on every card (llama-solos-tp.cpp, route REPLICATED) whose result mainline splits
+    // by rows: out_gather is split across the cards, so each card's gather keeps its own rows
+    bool          tp_rows_out = false;
 };
 
 enum {
@@ -103,6 +131,7 @@ struct llama_solos {
     mutable std::unordered_map<std::string, ggml_backend_buffer_type_t> dup_buft;
     std::unordered_map<const ggml_tensor *, const llama_solos_weight *> by_tensor;    // by handle
     std::unordered_set<const ggml_tensor *> owned;                                    // only a SOLOS op may read these
+    std::unordered_set<const ggml_tensor *> aux;                                      // index tensors any op may read
     std::map<std::string, llama_solos_census_row> census;                             // by codec
 
     // the tensors loaded here
@@ -144,6 +173,9 @@ struct llama_solos {
     // internal state between the load steps
     struct pending;
     std::shared_ptr<pending> load;
+
+    // the weights whose rows llama_prefetch_rows asks for (a table read lazily): unregistered when the model is freed
+    std::shared_ptr<void> prefetch_reg;
 };
 
 // 1. with the hyperparameters: read the solos.* metadata, check the architecture, build the registry and tell the
@@ -164,6 +196,14 @@ void llama_solos_finish(
         const std::vector<std::pair<std::string, ggml_tensor *>> & tensors_by_name,
         std::vector<std::unique_ptr<struct llama_mlock>> * lmlocks = nullptr);
 
+// --lazy-mode for a SOLOS weight the architecture reads lazily (TENSOR_READ_LAZY: a per-layer or n-gram table). True:
+// every tensor of the weight is read from the file's mapping on demand (not read at load, not mlocked, on the host,
+// whatever --load-mode says): on = always, auto = when the weight's tensors in the file exceed 4 GiB (mainline's rule,
+// on the whole table), off = never (the table is loaded as the rest of the model: --load-mode decides).
+bool llama_solos_table_lazy(const llama_model_loader & ml, const std::string & name);
+// llama_prefetch_rows on a SOLOS table read lazily: the file pages that rows `rows` of the table read are prefetched
+// (an n-gram table: each row's trellis blocks and scales). False: `t` is not such a table (mainline's prefetch runs).
+bool llama_solos_prefetch_rows(const ggml_tensor * t, const int32_t * rows, size_t n_rows);
 // A LoRA tensor named `name` on a SOLOS weight (or on a re-tiled mainline-typed tile): `handle` = the tensor the
 // graph holds for it, ne = (input features, output rows) as the tile table gives them. False: not a SOLOS weight.
 bool llama_solos_lora_target(const llama_solos & solos, const std::string & name, std::string & handle, int64_t ne[2]);
@@ -191,6 +231,7 @@ void llama_solos_cut_rows(const ggml_solos_params & full, ggml_type native,
         const std::vector<std::vector<uint8_t>> & payload, const std::vector<uint8_t> & scales, int64_t r0, int64_t r1,
         std::vector<std::vector<uint8_t>> & out_payload, std::vector<uint8_t> & out_scales);
 std::vector<std::string> llama_solos_payload_names(const llama_solos_unit & u);
+std::string llama_solos_scales_name(const llama_solos_unit & u);   // `<base>.solos.scales`, or an EXL3 matrix's own
 void llama_solos_fill_shard(llama_model_loader & ml, const llama_solos_unit & shard);
 
 // -sm tensor (llama-solos-tp.cpp; LLAMA_SOLOS_TENSOR_SPLIT=1, OFF by default). tp_begin / tp_end: around the

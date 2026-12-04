@@ -78,7 +78,7 @@ struct dense_writer {
                 break;
             case GGML_SOLOS_AFFINE: case GGML_SOLOS_AFFINE_GROUPED: case GGML_SOLOS_TRELLIS:
             case GGML_SOLOS_CODEBOOK: case GGML_SOLOS_TCQ:
-                add(u.base + ".weight");
+                add(u.pname.empty() ? u.base + ".weight" : u.pname);   // a matrix of a mode 11 / 12 tile: its own name
                 break;
             case GGML_SOLOS_SIGN:
                 add(u.base + ".weight"); add(u.base + ".solos.u");
@@ -106,8 +106,9 @@ struct dense_writer {
             tile.payload[i] = payload[i].data() + (stacked_ternary ? 0 : slot * each);
         }
         std::vector<uint8_t> scales;
-        if (has(u.base + ".solos.scales")) {
-            scales = read(u.base + ".solos.scales");
+        const std::string scales_name = u.sname.empty() ? u.base + ".solos.scales" : u.sname;
+        if (has(scales_name)) {
+            scales = read(scales_name);
             tile.scales = scales.data() + slot * (scales.size() / p.n_tiles);
         }
         if (u.file_mode == GGML_SOLOS_CODEBOOK) {
@@ -124,6 +125,151 @@ struct dense_writer {
         }
         if (!ggml_solos_decode_dense(&tile, dst)) {
             throw std::runtime_error(format("SOLOS: tile '%s' (%s) does not decode", u.base.c_str(), ggml_solos_mode_name(p.mode)));
+        }
+    }
+
+    // the stored index of a tile of mode 11 / 12 (`solos.pos` / `solos.index`, u16 or u32); empty when absent
+    std::vector<int64_t> index_of(const std::string & name) {
+        std::vector<int64_t> idx;
+        if (!has(name)) {
+            return idx;
+        }
+        const auto bytes = read(name);
+        const bool narrow = ml.get_tensor_meta(name.c_str())->type == GGML_TYPE_I16;
+        idx.resize(bytes.size() / (narrow ? 2 : 4));
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = narrow ? (int64_t) ((const uint16_t *) bytes.data())[i] : (int64_t) ((const uint32_t *) bytes.data())[i];
+        }
+        return idx;
+    }
+
+    // exl3_rows / exl3_parts (modes 11, 12): the weight's dense out x in matrix from its matrices and its index
+    void decode_composite(const llama_solos_weight & w, float * m) {
+        const int64_t out = w.out_full, in = w.in_full;
+        const std::string base = w.units.front().base;
+        if (w.cols) {
+            const auto idx = index_of(base + ".solos.index");
+            std::fill(m, m + out * in, 0.0f);
+            int64_t c0 = 0;
+            for (const auto & u : w.units) {
+                std::vector<float> part((size_t) u.params.out * u.params.in);
+                decode_tile(u, 0, part.data());
+                for (int64_t r = 0; r < out; ++r) {
+                    for (int64_t j = 0; j < u.params.in; ++j) {
+                        m[r * in + idx[(size_t) (c0 + j)]] = part[(size_t) (r * u.params.in + j)];
+                    }
+                }
+                c0 += u.params.in;
+            }
+            return;
+        }
+        int64_t stored = 0;
+        for (const auto & u : w.units) {
+            stored += u.params.out;
+        }
+        std::vector<float> st((size_t) stored * in);
+        for (const auto & u : w.units) {
+            decode_tile(u, 0, st.data() + (size_t) u.row0 * in);
+        }
+        if (w.composite == GGML_SOLOS_TRELLIS_ROWS) {
+            const auto pos = index_of(base + ".solos.pos");
+            for (int64_t r = 0; r < out; ++r) {
+                const int64_t s = pos.empty() ? r : pos[(size_t) r];
+                std::copy(st.begin() + s * in, st.begin() + (s + 1) * in, m + r * in);
+            }
+            return;
+        }
+        const auto idx = index_of(base + ".solos.index");          // exl3_parts by rows: the rest of W is zero
+        std::fill(m, m + out * in, 0.0f);
+        for (size_t j = 0; j < idx.size(); ++j) {
+            std::copy(st.begin() + (int64_t) j * in, st.begin() + ((int64_t) j + 1) * in, m + idx[j] * in);
+        }
+    }
+
+    // expert `slot` of an exl3_parts group (the parts sharing `first`'s base) as its dense out x in matrix
+    void decode_parts_expert(const llama_solos_weight & w, const llama_solos_unit & first, int64_t slot, float * m) {
+        const auto all = index_of(first.base + ".solos.index");
+        const std::vector<int64_t> idx(all.begin() + slot * first.kept, all.begin() + (slot + 1) * first.kept);
+        const int64_t n_in = first.sub_cols ? first.n_full : first.params.in;
+        const int64_t n_out = first.sub_cols ? first.params.out : first.n_full;
+        std::fill(m, m + n_out * n_in, 0.0f);
+        int64_t at = 0;
+        for (const auto & u : w.units) {
+            if (u.base != first.base || u.sub < 0 || u.part != first.part) {
+                continue;
+            }
+            std::vector<float> part((size_t) u.params.out * u.params.in);
+            decode_tile(u, slot, part.data());
+            for (int64_t r = 0; r < u.params.out; ++r) {
+                for (int64_t j = 0; j < u.params.in; ++j) {
+                    const float v = part[(size_t) (r * u.params.in + j)];
+                    if (first.sub_cols) {
+                        m[r * n_in + idx[(size_t) (at + j)]] = v;
+                    } else {
+                        m[idx[(size_t) (at + r)] * n_in + j] = v;
+                    }
+                }
+            }
+            at += first.sub_cols ? u.params.in : u.params.out;
+        }
+    }
+
+    // 128 stored rows of a table class from block b: its 8 tile columns copied together as one EXL3 matrix of 128 rows
+    // (the trellis of a 128-row block of an EXL3 matrix is itself one), the block's chunk's suh, its rows' svh
+    void table_block(const llama_solos_unit & u, const std::vector<uint8_t> & trellis, const std::vector<uint8_t> & scales,
+            int64_t b, float * dst) {
+        const ggml_solos_params & p = u.params;
+        const int64_t in = p.in, tn_count = p.out / 16, words = 8 * (int64_t) p.p0;
+        const int64_t chunk = (int64_t) ((uint32_t) p.p1 >> 8) * 128, n_chunks = (p.out + chunk - 1) / chunk;
+        std::vector<uint16_t> block((size_t) (in / 16 * 8 * words));
+        const uint16_t * src = (const uint16_t *) trellis.data();
+        for (int64_t tk = 0; tk < in / 16; ++tk) {
+            memcpy(block.data() + tk * 8 * words, src + (tk * tn_count + b * 8) * words, (size_t) (8 * words) * sizeof(uint16_t));
+        }
+        std::vector<uint8_t> sc((size_t) (in + 128) * 2);
+        memcpy(sc.data(), scales.data() + 2 * ((b * 128) / chunk) * in, (size_t) in * 2);
+        memcpy(sc.data() + 2 * in, scales.data() + 2 * (n_chunks * in + b * 128), 256);
+        ggml_solos_tile tile = {};
+        tile.mode = GGML_SOLOS_TRELLIS; tile.out = 128; tile.in = (int32_t) in; tile.p0 = p.p0; tile.p1 = p.p1 & 0xF;
+        tile.payload[0] = (const uint8_t *) block.data();
+        tile.scales = sc.data();
+        if (!ggml_solos_decode_dense(&tile, dst)) {
+            throw std::runtime_error(format("SOLOS: a block of the table '%s' does not decode", u.base.c_str()));
+        }
+    }
+
+    // exl3_table (mode 13): the table written a window of rows at a time (Qwen4's is 20 billion values): each class's
+    // rows in the window are a run of its stored rows, decoded by whole 128-row blocks
+    template <typename Put>
+    void decode_table(const llama_solos_weight & w, Put && put_rows) {
+        const std::string base = w.units.front().base;
+        const auto map = read(base + ".solos.map");
+        const int64_t rows = (int64_t) map.size(), in = w.in_full, window = 1 << 16;
+        std::vector<std::vector<uint8_t>> trellis, scales;
+        for (const auto & u : w.units) {
+            trellis.push_back(read(u.pname));
+            scales.push_back(read(u.sname));
+        }
+        std::vector<int64_t> before(w.units.size(), 0);        // the rows of each class before the window
+        std::vector<float> m((size_t) (window * in)), blk((size_t) (128 * in));
+        for (int64_t r0 = 0; r0 < rows; r0 += window) {
+            const int64_t n = std::min(window, rows - r0);
+            for (size_t c = 0; c < w.units.size(); ++c) {
+                int64_t local = before[c], b_held = -1;
+                for (int64_t r = r0; r < r0 + n; ++r) {
+                    if (map[(size_t) r] != c) {
+                        continue;
+                    }
+                    if (local / 128 != b_held) {
+                        b_held = local / 128;
+                        table_block(w.units[c], trellis[c], scales[c], b_held, blk.data());
+                    }
+                    std::copy(blk.begin() + (local % 128) * in, blk.begin() + (local % 128 + 1) * in, m.begin() + (r - r0) * in);
+                    ++local;
+                }
+                before[c] = local;
+            }
+            put_rows(m.data(), n);
         }
     }
 
@@ -223,6 +369,9 @@ void llama_solos_write_dense(const std::string & fname_in, const std::string & f
         tile_tensors.insert(w.handle);
         for (const auto & u : w.units) {
             tile_tensors.insert(u.base + ".weight");
+            if (!u.pname.empty()) {
+                tile_tensors.insert(u.pname);   // a matrix of a mode 11 to 13 tile (its other tensors are `.solos.*`)
+            }
         }
     }
     ggml_init_params params = { ggml_tensor_overhead() * (ml.weights_map.size() + solos.weights.size() + 8), nullptr, true };
@@ -322,8 +471,21 @@ void llama_solos_write_dense(const std::string & fname_in, const std::string & f
         } else {
             const llama_solos_weight & w = *it.w;
             const int64_t n_in = it.t->ne[0], n_out = it.t->ne[1];
-            std::vector<float> m((size_t) n_out * n_in);
-            if (w.kind != llama_solos_weight::EXPERTS) {
+            if (w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+                dw.decode_table(w, [&](const float * rows, int64_t n) {
+                    for (int64_t r = 0; r < n; ++r) {
+                        put_row(file, rows + r * n_in, n_in, type, ggml_get_name(it.t));
+                    }
+                });
+            } else if (w.composite != 0) {
+                std::vector<float> m((size_t) n_out * n_in);
+                dw.decode_composite(w, m.data());
+                put_matrix(m.data(), n_out, n_in, it.gdn, ggml_get_name(it.t));
+            }
+            std::vector<float> m(w.composite != 0 ? 0 : (size_t) n_out * n_in);
+            if (w.composite != 0) {
+                // written above
+            } else if (w.kind != llama_solos_weight::EXPERTS) {
                 for (const auto & u : w.units) {
                     dw.decode_tile(u, 0, m.data() + (size_t) u.row0 * n_in);
                 }
@@ -342,13 +504,17 @@ void llama_solos_write_dense(const std::string & fname_in, const std::string & f
                         const int32_t group = maps[k][2 * e], slot = maps[k][2 * e + 1];
                         const llama_solos_unit * unit = nullptr;
                         for (const auto & u : w.units) {
-                            unit = (u.part == k && u.params.group == group) ? &u : unit;
+                            unit = (u.part == k && u.params.group == group && u.sub <= 0 && unit == nullptr) ? &u : unit;
                         }
                         if (unit == nullptr || slot < 0 || slot >= unit->params.n_tiles) {
                             throw std::runtime_error(format("SOLOS: expert %d of '%s' names group %d slot %d, which the file lacks",
                                 (int) e, w.name.c_str(), group, slot));
                         }
-                        dw.decode_tile(*unit, slot, m.data() + (size_t) unit->row0 * n_in);
+                        if (unit->sub >= 0) {
+                            dw.decode_parts_expert(w, *unit, slot, m.data() + (size_t) unit->row0 * n_in);
+                        } else {
+                            dw.decode_tile(*unit, slot, m.data() + (size_t) unit->row0 * n_in);
+                        }
                     }
                     put_matrix(m.data(), n_out, n_in, it.gdn, ggml_get_name(it.t));
                 }
