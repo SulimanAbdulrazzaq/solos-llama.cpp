@@ -5,6 +5,8 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-solos.h"
+#include "llama-solos-loop.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -829,6 +831,11 @@ struct llama_model {
     llama_hadamard hdmd;
 
     llama_weight_scales w_scales;
+
+    // the compressed weights of a SOLOS GGUF (inactive for every other file)
+    llama_solos solos;
+    // a SOLOS loop on an architecture with no looped graph (llama-solos-loop.h; inactive for every other file)
+    llama_solos_loop solos_loop;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;

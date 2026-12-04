@@ -10,6 +10,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-solos-cache.h"
+#include "llama-solos-lru.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -593,7 +595,17 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
+        if (cparams.moe_cache_size > 0 && model.solos.active) {
+            // a SOLOS model: LLAMA_SOLOS_MOE_LRU=1 asks for the per-expert LRU (llama-solos-lru.h); otherwise, or when
+            // it cannot be made, the budget holds whole host-resident expert groups on their layer's device
+            const char * lru_env = getenv("LLAMA_SOLOS_MOE_LRU");
+            if (lru_env != nullptr && atoi(lru_env) != 0) {
+                solos_lru = llama_solos_lru_create(model, backend_ptrs, cparams.moe_cache_size, cparams.moe_cache_cpu_share, model.no_alloc());
+            }
+            if (solos_lru == nullptr) {
+                llama_solos_moe_cache(model, backend_ptrs, cparams.moe_cache_size, model.no_alloc());
+            }
+        } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
@@ -620,6 +632,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    llama_solos_lru_free(solos_lru);   // the SOLOS LRU MoE cache's banks and maps (prints its hit rate)
+    solos_lru = nullptr;
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -3064,6 +3078,10 @@ ggml_cgraph * llama_context::graph_reserve(
         llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
         hadamard_verified = true;
     }
+    if (!solos_verified && gf && model.solos.active) {
+        llama_solos_verify_graph(model.solos, gf);
+        solos_verified = true;
+    }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
@@ -3116,6 +3134,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.solos         =*/ model.solos.active ? &model.solos : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -3186,6 +3205,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+        return true;
+    }
+    // the device maps of the SOLOS LRU MoE cache
+    if (lctx->solos_lru && llama_solos_lru_copy(lctx->solos_lru, backend, src, dst, graph)) {
         return true;
     }
 

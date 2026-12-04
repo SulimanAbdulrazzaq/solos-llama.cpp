@@ -1,3 +1,49 @@
+# SOLOS fork of llama.cpp
+
+This fork runs **SOLOS GGUF files**: sub-3-bit and 2-bit models made with SOLOS, a post-training quantization tool.
+Mainline llama.cpp can't load them; this fork computes them packed, on CPU and CUDA.
+
+### First model: Inkling-2-Mini at 2.43 bpw
+
+8.01 GB, the same size as Unsloth's UD-IQ1_M. Both are measured with the same code on the same held-out text, as KL
+from BF16 (lower is better):
+
+| | SOLOS | UD-IQ1_M |
+|---|---|---|
+| Web text | **0.036** | 0.092 |
+| WikiText-2 | **0.041** | 0.095 |
+| Math | **0.024** | 0.055 |
+| Chat | **0.028** | 0.074 |
+| Long context | **0.032** | 0.057 |
+| Code | 0.031 | **0.024** |
+| Top-1 agreement | **92.1%** | 87.4% |
+
+Averaged over the six sets, that's **51% lower KL** at the same size.
+
+**Speed** on one NVIDIA L4: **888 t/s prefill, 37 t/s generation**.
+
+### Run it
+
+Download a package from [Releases](https://github.com/SulimanAbdulrazzaq/solos-llama.cpp/releases) (Linux CUDA, Windows
+CUDA, Windows CPU) and the model from
+[Hugging Face](https://huggingface.co/Sula9000/Inkling-2-Mini-SOLOS-2.43bpw-GGUF), then:
+
+```
+llama-server -m inkling2_mini_2.43bpw.solos.gguf -ngl 99 --jinja
+```
+
+Open `http://localhost:8080`, or point any OpenAI-compatible app at `http://localhost:8080/v1`. Unsloth Studio supports
+a custom llama.cpp folder, so it should work there too (not tested yet).
+
+Build from source, backends and switches: [SOLOS.md](SOLOS.md). Credits: [NOTICE-SOLOS.md](NOTICE-SOLOS.md).
+
+The project is early. More models and better checkpoints are coming, and compute is the main limit. For collaboration
+or GPU time, open an issue.
+
+---
+
+*Below is upstream llama.cpp's README.*
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

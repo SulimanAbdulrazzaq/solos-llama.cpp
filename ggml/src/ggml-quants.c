@@ -5761,6 +5761,17 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I64:
             // nothing to validate
             break;
+        case GGML_TYPE_SOLOS_B1:
+        case GGML_TYPE_SOLOS_U2:
+        case GGML_TYPE_SOLOS_U3:
+        case GGML_TYPE_SOLOS_U4:
+        case GGML_TYPE_SOLOS_U5:
+        case GGML_TYPE_SOLOS_U6:
+        case GGML_TYPE_SOLOS_U7:
+        case GGML_TYPE_SOLOS_U8:
+            // SOLOS codes and sign bits (ggml-solos.h): every bit pattern is a valid code; the size was checked above,
+            // the scales beside them are validated as their own (float) tensors
+            break;
         default:
             {
                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);

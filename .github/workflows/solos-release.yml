@@ -1,0 +1,135 @@
+name: SOLOS release binaries
+
+# Builds the SOLOS fork's prebuilt packages and attaches them to a DRAFT release. Manual only.
+# CPU code: portable x86-64 with AVX2 / FMA / F16C (GGML_NATIVE=OFF), never the build machine's own flags.
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "all, or a space-separated subset of: linux-cuda windows-cuda windows-cpu"
+        default: all
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: solos-build-${{ github.run_number }}
+  CPU_FLAGS: -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+  COMMON: -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+  TARGETS: llama-server llama-cli llama-completion llama-bench llama-perplexity
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Draft release
+        run: |
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "SOLOS build ${{ github.run_number }}" \
+            --notes "SOLOS fork of llama.cpp, commit $GITHUB_SHA. Linux x86-64 CUDA 12.8 (sm_75 to sm_120), Windows x86-64 CUDA 12.4 (sm_75 to sm_90) and 13.5 (sm_75 to sm_120), Windows x86-64 CPU. CPU code needs AVX2. Windows CUDA: built, not yet run on a Windows GPU."
+
+  linux-cuda:
+    needs: release
+    if: inputs.jobs == 'all' || contains(inputs.jobs, 'linux-cuda')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends git cmake ninja-build build-essential gh ca-certificates
+      - uses: actions/checkout@v6
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja $COMMON $CPU_FLAGS -DGGML_CUDA=ON '-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;120' \
+            '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined
+          cmake --build build -j "$(nproc)" --target $TARGETS llama-solos-cuda-check
+      - name: Package
+        run: |
+          N=solos-llama-linux-x64-cuda12.8
+          mkdir -p "$N"
+          for t in $TARGETS llama-solos-cuda-check; do cp build/bin/$t "$N/"; done
+          cp -a build/bin/*.so* "$N/"
+          for p in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do cp -L /usr/local/cuda/lib64/$p "$N/"; done
+          cp LICENSE SOLOS.md NOTICE-SOLOS.md "$N/" && cp -r licenses "$N/"
+          rm -rf build                    # the objects: the runner is nearly out of disk by now
+          printf 'SOLOS llama.cpp fork, Linux x86-64, CUDA 12.8 (sm_75 to sm_120). Needs an NVIDIA driver for CUDA 12.8 (R570+) and an AVX2 CPU.\n  ./llama-server -m MODEL.solos.gguf -ngl 99 --jinja\n' > "$N/README.txt"
+          tar -czf "$N.tar.gz" "$N"
+          ls -la "$N.tar.gz"
+          gh release upload "$TAG" "$N.tar.gz" --clobber -R "$GITHUB_REPOSITORY"   # no git in the container
+
+  windows-cuda:
+    needs: release
+    if: inputs.jobs == 'all' || contains(inputs.jobs, 'windows-cuda')
+    runs-on: windows-2022
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.4'
+            archs: '75;80;86;89;90'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5'
+            archs: '75;80;86;89;90;120'
+            defines: ''
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Cuda Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ matrix.cuda }}
+          cuda_arch: x64
+      - name: Install Ninja
+        run: choco install ninja
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja %COMMON% %CPU_FLAGS% -DGGML_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" ${{ matrix.defines }}
+          if errorlevel 1 exit /b 1
+          cmake --build build -j %NUMBER_OF_PROCESSORS% --target %TARGETS%
+      - name: Package
+        shell: pwsh
+        run: |
+          $n = "solos-llama-win-x64-cuda${{ matrix.cuda }}"
+          New-Item -ItemType Directory $n | Out-Null
+          foreach ($t in $env:TARGETS.Split(' ')) { Copy-Item "build\bin\$t.exe" $n }
+          Copy-Item build\bin\*.dll $n
+          Get-ChildItem -Recurse "$env:CUDA_PATH\bin" -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll | Copy-Item -Destination $n
+          Copy-Item LICENSE, SOLOS.md, NOTICE-SOLOS.md $n
+          Copy-Item -Recurse licenses $n
+          "SOLOS llama.cpp fork, Windows x86-64, CUDA ${{ matrix.cuda }}. Built, not yet run on a Windows GPU. Needs an AVX2 CPU.`r`n  llama-server.exe -m MODEL.solos.gguf -ngl 99 --jinja" | Set-Content "$n\README.txt"
+          Compress-Archive -Path $n -DestinationPath "$n.zip"
+          Get-Item "$n.zip" | Format-List Name, Length
+          gh release upload $env:TAG "$n.zip" --clobber
+
+  windows-cpu:
+    needs: release
+    if: inputs.jobs == 'all' || contains(inputs.jobs, 'windows-cpu')
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Ninja
+        run: choco install ninja
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja %COMMON% %CPU_FLAGS%
+          if errorlevel 1 exit /b 1
+          cmake --build build -j %NUMBER_OF_PROCESSORS% --target %TARGETS%
+      - name: Package
+        shell: pwsh
+        run: |
+          $n = "solos-llama-win-x64-cpu"
+          New-Item -ItemType Directory $n | Out-Null
+          foreach ($t in $env:TARGETS.Split(' ')) { Copy-Item "build\bin\$t.exe" $n }
+          Copy-Item build\bin\*.dll $n
+          Copy-Item LICENSE, SOLOS.md, NOTICE-SOLOS.md $n
+          Copy-Item -Recurse licenses $n
+          "SOLOS llama.cpp fork, Windows x86-64, CPU. Needs an AVX2 CPU.`r`n  llama-server.exe -m MODEL.solos.gguf --jinja" | Set-Content "$n\README.txt"
+          Compress-Archive -Path $n -DestinationPath "$n.zip"
+          gh release upload $env:TAG "$n.zip" --clobber

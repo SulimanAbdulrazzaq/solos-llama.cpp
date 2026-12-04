@@ -329,10 +329,18 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             throw std::runtime_error("LoRA tensor pair for '" + name + "' is missing one component");
         }
 
-        // device buft and device ctx
-        const auto * model_tensor = model.get_tensor(name.c_str());
+        // device buft and device ctx. A SOLOS weight (llama-solos.h): the graph holds its handle, and the shape the
+        // LoRA must match is the tile table's, not the packed handle's
+        std::string model_name = name;
+        int64_t model_ne[2] = { 0, 0 };
+        const bool on_solos = model.solos.active && llama_solos_lora_target(model.solos, name, model_name, model_ne);
+        const auto * model_tensor = model.get_tensor(model_name.c_str());
         if (!model_tensor) {
             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
+        }
+        if (!on_solos) {
+            model_ne[0] = model_tensor->ne[0];
+            model_ne[1] = model_tensor->ne[1];
         }
         // build_lora_mm feeds a folded weight's LoRA delta the primal input, so folded matmul weights are fine;
         // a latent lookup table (token_embd, also the head when the output is tied) stores rotated rows, refuse it
@@ -363,11 +371,11 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         // validate tensor shape
         if (is_token_embd) {
             // expect B to be non-transposed, A and B are flipped; see llm_build_inp_embd()
-            if (model_tensor->ne[0] != w.b->ne[1] || model_tensor->ne[1] != w.a->ne[1]) {
+            if (model_ne[0] != w.b->ne[1] || model_ne[1] != w.a->ne[1]) {
                 throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
             }
         } else {
-            if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
+            if (model_ne[0] != w.a->ne[0] || model_ne[1] != w.b->ne[1]) {
                 throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
             }
             if (w.a->ne[1] != w.b->ne[0]) {
@@ -381,6 +389,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         ggml_set_name(tensor_a, w.a->name);
         ggml_set_name(tensor_b, w.b->name);
         adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        if (model_name != name) {
+            adapter.ab_map[model_name] = adapter.ab_map[name];   // the graph looks a weight up by the tensor it holds
+        }
     }
 
     // allocate tensors / buffers and zero

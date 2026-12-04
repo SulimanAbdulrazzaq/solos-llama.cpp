@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-solos.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
@@ -1071,6 +1072,25 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_MUL_MAT_ID: {
                 split_state = handle_mul_mat(src_ss);
             } break;
+            case GGML_OP_SOLOS_MUL_MAT:
+            case GGML_OP_SOLOS_MUL_MAT_ID: {
+                // SOLOS (ggml-solos.h): the packed weight's state (its first payload) and the activation's, as a matmul;
+                // the ids and the expert map are replicated. A replicated weight passes a partial or token-split input
+                // through (the product is linear and row-wise)
+                const int first = tensor->op == GGML_OP_SOLOS_MUL_MAT_ID ? 3 : 1;
+                std::vector<ggml_backend_meta_split_state> mm(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1});
+                mm[0] = src_ss[first];
+                mm[1] = src_ss[0];
+                if (mm[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        (mm[1].axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || (mm[1].axis >= GGML_BACKEND_SPLIT_AXIS_1 && mm[1].axis < GGML_MAX_DIMS))) {
+                    split_state = mm[1];
+                } else {
+                    split_state = handle_mul_mat(mm);
+                }
+            } break;
+            case GGML_OP_SOLOS_GET_ROWS: {
+                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+            } break;
             case GGML_OP_OUT_PROD: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1453,6 +1473,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             } else if (t_ij->src[i] != nullptr && ggml_backend_buffer_is_meta(t_ij->src[i]->buffer)) {
                 t_ij->src[i] = ggml_backend_meta_buffer_simple_tensor(tensor->src[i], j);
             }
+        }
+        if (ggml_solos_is_op(tensor->op)) {
+            // a card's SOLOS node computes its own rows from its own input features (llama-solos-tp.cpp)
+            ggml_solos_localize_params(t_ij);
         }
 
         simple_tensors.push_back(t_ij);

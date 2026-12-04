@@ -22,6 +22,7 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_solos;
 
 class llama_moe_cache;
 struct llama_weight_scales;
@@ -898,6 +899,8 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    const llama_solos * solos = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1177,6 +1180,8 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
 
+    const llama_solos * solos;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
@@ -1210,6 +1215,11 @@ struct llm_graph_context {
                      int   il) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
+    // rows of a lookup table: ggml_get_rows, or the SOLOS lookup for a SOLOS weight
+    ggml_tensor * build_get_rows(
+              ggml_tensor * w,
+              ggml_tensor * ids) const;
+
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
               ggml_tensor * cur) const;

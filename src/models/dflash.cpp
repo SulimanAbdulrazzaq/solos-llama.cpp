@@ -277,6 +277,16 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     return model_other->output;
 }
 
+// SOLOS: a weight borrowed from the target that the target stores as a packed tile. The draft's own graph carries the
+// draft model's registry (none), so the product or the row lookup must go through the TARGET's. nullptr: a plain weight.
+static const llama_solos * target_solos(const llm_graph_context & g, const ggml_tensor * w) {
+    if (g.cparams.ctx_other == nullptr) {
+        return nullptr;
+    }
+    const llama_solos & s = llama_get_model(g.cparams.ctx_other)->solos;
+    return s.active && s.find(w) ? &s : nullptr;
+}
+
 // DFlash decoder, dual-mode by batch type:
 //   * embd batch  -> fused target features: project + inject K/V into the cache.
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
@@ -443,9 +453,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
-        ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    ggml_tensor * inpL;
+    if (model.dspark_mask_embd) {
+        inpL = build_dspark_inp_block(*this, model, inp_tokens);
+    } else {
+        ggml_tensor * tok_embd = get_tok_embd(*this, model);
+        const llama_solos * tok_solos = target_solos(*this, tok_embd);
+        inpL = tok_solos ? tok_solos->build_rows(ctx0, *tok_solos->find(tok_embd), inp_tokens)
+                         : ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    }
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -558,7 +574,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const llama_solos * out_solos = target_solos(*this, output);
+    cur = out_solos ? out_solos->build_mm(ctx0, *out_solos->find(output), cur) : build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

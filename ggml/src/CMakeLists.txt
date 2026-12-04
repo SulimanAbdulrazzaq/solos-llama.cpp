@@ -199,6 +199,10 @@ add_library(ggml-base
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c
+            ggml-solos.c
+            ../include/ggml-solos.h
+            ggml-solos-ref.c
+            ../include/ggml-solos-ref.h
             ggml-quants.h
             gguf.cpp)
 

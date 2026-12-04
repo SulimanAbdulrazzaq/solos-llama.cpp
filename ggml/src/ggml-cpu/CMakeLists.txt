@@ -56,7 +56,15 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/solos-ops.h
+        ggml-cpu/solos-ops.cpp
+        ggml-cpu/solos-simd.h
+        ggml-cpu/solos-simd.cpp
         )
+    if (NOT MSVC)
+        # the SOLOS kernels that promise the reference kernels' bits need a multiply and an add to stay two operations
+        set_source_files_properties(ggml-cpu/solos-simd.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
     target_include_directories(${GGML_CPU_NAME} PRIVATE . ggml-cpu)

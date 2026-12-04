@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -124,6 +125,13 @@ struct llama_model_loader {
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
+
+    // SOLOS (llama-solos.h): the names of SOLOS weights (their shape is checked there, not here), and for a weight
+    // whose own tensor is not in the file under that name, the tensor that stands for it
+    std::unordered_set<std::string> solos_weights;
+    std::unordered_map<std::string, std::string> solos_alias;
+    // the registry of the SOLOS weights while a SOLOS model loads: where a SOLOS weight is placed (llama-solos-device.h)
+    const struct llama_solos * solos = nullptr;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
     gguf_context_ptr metadata_ptr;

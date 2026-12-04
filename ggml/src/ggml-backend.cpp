@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-solos.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -1190,6 +1191,8 @@ struct ggml_backend_sched_split {
     struct ggml_tensor ** inputs;
     int n_inputs;
     int inputs_capacity;
+    // SOLOS nodes of this split whose packed operands are held by another backend (ggml_solos_fallback_add)
+    int n_solos_fallback;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1740,6 +1743,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->n_solos_fallback = 0;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
@@ -1791,9 +1795,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->n_solos_fallback = 0;
                 cur_backend_id = node_backend_id;
             }
             split_has_nodes = true;
+
+            // a SOLOS node whose packed operands (the sources after x, or after x, ids and map) have to be copied
+            // to this backend is a fallback: its weight is held by another backend
+            bool solos_operand_copied = false;
+            const int solos_first_operand = !ggml_solos_is_op(node->op) ? GGML_MAX_SRC : node->op == GGML_OP_SOLOS_MUL_MAT_ID ? 3 : 1;
 
             // find inputs that are not on the same backend
             for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1807,6 +1817,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                    // a host operand copied to a device for a large batch is op offload (by design), not a fallback
+                    const ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+                    solos_operand_copied = solos_operand_copied ||
+                        (j >= solos_first_operand && !(src_buf != NULL && ggml_backend_buffer_is_host(src_buf)));
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
@@ -1833,6 +1847,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
+            }
+            if (solos_operand_copied) {
+                split->n_solos_fallback++;
             }
         }
         split->i_end = graph->n_nodes;
@@ -2322,6 +2339,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
+        }
+
+        if (split->n_solos_fallback > 0) {
+            // SOLOS operations computed on a backend that does not hold their weight: counted, never silent
+            ggml_solos_fallback_add(split->n_solos_fallback);
         }
 
         if (!sched->callback_eval) {

@@ -10,6 +10,7 @@
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
+#include "ggml-solos.h"
 
 #ifdef GGML_USE_CPU_HBM
 #include <hbwmalloc.h>
@@ -960,6 +961,62 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_SOLOS_B1] = {
+        .type_name                = "solos_b1",
+        .blck_size                = 8,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_b1,
+    },
+    [GGML_TYPE_SOLOS_U2] = {
+        .type_name                = "solos_u2",
+        .blck_size                = 4,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u2,
+    },
+    [GGML_TYPE_SOLOS_U3] = {
+        .type_name                = "solos_u3",
+        .blck_size                = 8,
+        .type_size                = 3,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u3,
+    },
+    [GGML_TYPE_SOLOS_U4] = {
+        .type_name                = "solos_u4",
+        .blck_size                = 2,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u4,
+    },
+    [GGML_TYPE_SOLOS_U5] = {
+        .type_name                = "solos_u5",
+        .blck_size                = 8,
+        .type_size                = 5,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u5,
+    },
+    [GGML_TYPE_SOLOS_U6] = {
+        .type_name                = "solos_u6",
+        .blck_size                = 4,
+        .type_size                = 3,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u6,
+    },
+    [GGML_TYPE_SOLOS_U7] = {
+        .type_name                = "solos_u7",
+        .blck_size                = 8,
+        .type_size                = 7,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u7,
+    },
+    [GGML_TYPE_SOLOS_U8] = {
+        .type_name                = "solos_u8",
+        .blck_size                = 1,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_solos_to_float_u8,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -1118,9 +1175,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "SOLOS_MUL_MAT",
+    "SOLOS_MUL_MAT_ID",
+    "SOLOS_GET_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1296,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "solos_mul_mat(w,x)",
+    "solos_mul_mat_id(w,x,ids)",
+    "solos_get_rows(w,ids)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 

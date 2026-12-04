@@ -51,6 +51,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/solos-common.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -2784,6 +2785,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
+        case GGML_OP_SOLOS_MUL_MAT:
+            ggml_cuda_op_solos_mul_mat(ctx, dst);
+            break;
+        case GGML_OP_SOLOS_MUL_MAT_ID:
+            ggml_cuda_op_solos_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_SOLOS_GET_ROWS:
+            ggml_cuda_op_solos_get_rows(ctx, dst);
+            break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
@@ -4295,6 +4305,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return false;
                 }
             }
+        case GGML_OP_SOLOS_MUL_MAT:
+        case GGML_OP_SOLOS_MUL_MAT_ID:
+        case GGML_OP_SOLOS_GET_ROWS:
+            // true only for the modes the SOLOS kernels implement, with the packed operands on this device (or on
+            // the host for a batch large enough to offload: the scheduler copies them, --op-offload)
+            return ggml_cuda_solos_supports_op(dev_ctx->device, op,
+                ggml_cuda_solos_op_batch(op) >= dev_ctx->op_offload_min_batch_size);
         case GGML_OP_OUT_PROD:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
@@ -4698,6 +4715,10 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
     switch (op->op) {
+        case GGML_OP_SOLOS_MUL_MAT:
+        case GGML_OP_SOLOS_MUL_MAT_ID:
+        case GGML_OP_SOLOS_GET_ROWS:
+            return ggml_cuda_solos_op_batch(op);
         case GGML_OP_GET_ROWS:
             return 0;
         case GGML_OP_MUL_MAT:

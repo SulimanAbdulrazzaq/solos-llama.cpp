@@ -504,6 +504,12 @@ private:
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
+    // true after the SOLOS check passes on a reserved graph: no SOLOS tensor is read outside a SOLOS operation
+    bool solos_verified = false;
+
+    // the per-expert LRU MoE cache of a SOLOS model (LLAMA_SOLOS_MOE_LRU=1), freed with the context
+    struct llama_solos_lru * solos_lru = nullptr;
+
     // perf
     mutable int64_t t_start_us  = 0;
     mutable int64_t t_load_us   = 0;

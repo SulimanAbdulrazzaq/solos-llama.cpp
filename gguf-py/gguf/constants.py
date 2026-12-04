@@ -598,6 +598,20 @@ class Keys:
         INVERSE_WEIGHT_NAMES = "prism.hadamard.inverse_weight_names"
         GDN_V_GROUPED        = "prism.hadamard.gdn_v_grouped"
 
+    class Solos:
+        # a SOLOS GGUF (src/llama-solos.h): the file-level keys; the tile table is the arrays under TILE_PREFIX
+        FORMAT_VERSION       = "solos.format_version"
+        MIN_RUNTIME_VERSION  = "solos.min_runtime_version"
+        CODECS               = "solos.codecs"
+        CODEC_CENSUS         = "solos.codec_census"
+        PARAMS_TOTAL         = "solos.params_total"
+        BPW_FILE             = "solos.bpw.file"
+        BPW_PAYLOAD          = "solos.bpw.payload"
+        MANIFEST             = "solos.manifest"
+        TILE_PREFIX          = "solos.tile."
+        SHARED_PREFIX        = "solos.shared."
+        SENTINEL_TENSOR      = "solos.sentinel"
+
 
 #
 # recommended mapping of model tensor names for storage in gguf
@@ -7620,6 +7634,15 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    # SOLOS storage types (ggml/include/ggml-solos.h): packed sign bits and packed k-bit codes; 136..159 reserved
+    SOLOS_B1 = 128
+    SOLOS_U2 = 129
+    SOLOS_U3 = 130
+    SOLOS_U4 = 131
+    SOLOS_U5 = 132
+    SOLOS_U6 = 133
+    SOLOS_U7 = 134
+    SOLOS_U8 = 135
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7678,6 +7701,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
 
+    SOLOS                = 4096  # a SOLOS file: every tile has its own codec
     GUESSED              = 1024  # not specified in the model file
 
 
@@ -7872,6 +7896,14 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.SOLOS_B1: (8, 1),
+    GGMLQuantizationType.SOLOS_U2: (4, 1),
+    GGMLQuantizationType.SOLOS_U3: (8, 3),
+    GGMLQuantizationType.SOLOS_U4: (2, 1),
+    GGMLQuantizationType.SOLOS_U5: (8, 5),
+    GGMLQuantizationType.SOLOS_U6: (4, 3),
+    GGMLQuantizationType.SOLOS_U7: (8, 7),
+    GGMLQuantizationType.SOLOS_U8: (1, 1),
 }
 
 

@@ -29,6 +29,14 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-solos.cpp
+    llama-solos-loop.cpp
+    llama-solos-device.cpp
+    llama-solos-cache.cpp
+    llama-solos-dense.cpp
+    llama-solos-split.cpp
+    llama-solos-lru.cpp
+    llama-solos-tp.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
