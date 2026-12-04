@@ -1827,13 +1827,24 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+const llama_solos * llm_graph_context::solos_for(const ggml_tensor * w) const {
+    if (solos && solos->find(w)) {
+        return solos;
+    }
+    if (cparams.ctx_other) {
+        const llama_solos & other = llama_get_model(cparams.ctx_other)->solos;
+        if (other.active && other.find(w)) {
+            return &other;
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_get_rows(
           ggml_tensor * w,
           ggml_tensor * ids) const {
-    if (solos) {
-        if (const llama_solos_weight * sw = solos->find(w)) {
-            return solos->build_rows(ctx0, *sw, ids);
-        }
+    if (const llama_solos * s = solos_for(w)) {
+        return s->build_rows(ctx0, *s->find(w), ids);
     }
     return ggml_get_rows(ctx0, w, ids);
 }
@@ -1923,17 +1934,19 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a weight the converter would have re-tiled (llama-solos.h): the activation is permuted around the product. A
     // LoRA delta is in llama.cpp's own (converted) order: it reads the input as given and adds after the re-tiling.
+    // the re-tiling is the model's own (a re-tiled tile of a mainline type is not in the SOLOS registry's handles)
     const int solos_gdn = solos ? solos->gdn_of(w) : 0;
     ggml_tensor * cur_lora = cur;
     if (solos_gdn) {
         cur = solos->gdn_in(ctx0, cur, solos_gdn);
     }
-    const llama_solos_weight * sw = solos ? solos->find(w) : nullptr;
+    const llama_solos * wsolos = solos_for(w);   // this model's weight, or the target's (a draft borrowing it)
+    const llama_solos_weight * sw = wsolos ? wsolos->find(w) : nullptr;
 
     ggml_tensor * res;
     if (sw) {
         // a SOLOS weight: computed from its packed bytes
-        res = solos->build_mm(ctx0, *sw, cur);
+        res = wsolos->build_mm(ctx0, *sw, cur);
     } else {
         // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
         ggml_tensor * cur_mm = build_hadamard_input(w, cur);

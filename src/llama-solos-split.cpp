@@ -9,8 +9,11 @@
 //     svh is cut, the 16 x 16 tiles of the shard's rows are gathered for every input tile row.
 //   - FTRELLIS: A (out x rank) is cut as an EXL3 matrix; B and its scales go whole to every shard.
 //   - SIGN (NanoQuant): U's rows (sign bits and the per-row scale u1); V, the rank scales and v2 go to every shard.
+// A tile of EXL3 matrices (file modes 11 and 12: exl3_rows, exl3_parts): every matrix is cut as an EXL3 tile (whole
+// 128-row blocks; a matrix of fewer rows goes whole to one device), its shards in row order, so the tile's index reads
+// the same stacked rows (by columns: a matrix's shards are joined before the matrices are summed).
 // Not cut: ternary tiles (transcoded at load), MIXED_ROWS (a lookup table), reference-flag tiles, experts (mainline's
-// split buffer type holds no MUL_MAT_ID weight either), a weight created twice.
+// split buffer type holds no MUL_MAT_ID weight either), a weight created twice, an n-gram table (lookups).
 
 #include "llama-solos.h"
 
@@ -71,8 +74,20 @@ void llama_solos_row_split(llama_solos & solos, const std::vector<ggml_backend_d
 }
 
 bool llama_solos_row_cuttable(const llama_solos & solos, const llama_model_loader & ml, const llama_solos_weight & w) {
-    if (solos.row_split.size() < 2 || w.kind == llama_solos_weight::EXPERTS || w.composite != 0) {
-        return false;   // modes 11 to 13: the index gathers rows across the stored matrices, a row shard would cut it
+    if (solos.row_split.size() < 2 || w.kind == llama_solos_weight::EXPERTS || w.composite == GGML_SOLOS_TRELLIS_TABLE) {
+        return false;
+    }
+    if (w.composite != 0) {
+        // modes 11 and 12: every stored EXL3 matrix is cut by whole 128-row blocks (llama_solos_make_shards), the
+        // shards kept in row order so the index reads the same stacked rows; every device must run them
+        for (const auto & u : w.units) {
+            for (const auto & [dev, frac] : solos.row_split) {
+                if (!llama_solos_dev_runs_unit(dev, w, u, GGML_TYPE_COUNT)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     for (const auto & u : w.units) {
         if (!solos_mode_cuttable(u.file_mode) || u.params.n_tiles != 1 ||
@@ -98,7 +113,10 @@ bool llama_solos_row_cuttable(const llama_solos & solos, const llama_model_loade
 void llama_solos_make_shards(llama_solos_weight & w, const llama_solos & solos) {
     std::vector<llama_solos_unit> shards;
     for (const auto & u : w.units) {
-        const int64_t g   = solos_shard_granularity(u.params);
+        int64_t g = solos_shard_granularity(u.params);
+        if (w.composite != 0 && u.params.out % g != 0) {
+            g = u.params.out;   // an EXL3 matrix not of whole 128-row blocks: one shard, whole on one device
+        }
         const int64_t out = u.params.out;
         int64_t r0 = 0;
         double  acc = 0.0;
@@ -224,6 +242,9 @@ void llama_solos_cut_rows(const ggml_solos_params & full, ggml_type native,
 
 // the file tensors a unit's payload slots read, in slot order (as llama_solos_load_tensors takes them)
 std::vector<std::string> llama_solos_payload_names(const llama_solos_unit & u) {
+    if (!u.pname.empty()) {
+        return { u.pname };   // one EXL3 matrix of a tile of file mode 11 to 13
+    }
     switch (u.file_mode) {
         case GGML_SOLOS_SIGN:
             return u.params.p1 ? std::vector<std::string>{ u.base + ".weight", u.base + ".solos.u", u.base + ".solos.rv", u.base + ".solos.ru" }
@@ -235,14 +256,19 @@ std::vector<std::string> llama_solos_payload_names(const llama_solos_unit & u) {
     }
 }
 
+std::string llama_solos_scales_name(const llama_solos_unit & u) {
+    return u.sname.empty() ? u.base + ".solos.scales" : u.sname;
+}
+
 void llama_solos_fill_shard(llama_model_loader & ml, const llama_solos_unit & shard) {
     const auto names = llama_solos_payload_names(shard);
     std::vector<std::vector<uint8_t>> payload;
     for (const auto & name : names) {
         payload.push_back(llama_solos_read_tensor(ml, name));
     }
-    const bool has_scales = ml.get_tensor_meta((shard.base + ".solos.scales").c_str()) != nullptr;
-    const std::vector<uint8_t> scales = has_scales ? llama_solos_read_tensor(ml, shard.base + ".solos.scales") : std::vector<uint8_t>();
+    const std::string sname = llama_solos_scales_name(shard);
+    const bool has_scales = ml.get_tensor_meta(sname.c_str()) != nullptr;
+    const std::vector<uint8_t> scales = has_scales ? llama_solos_read_tensor(ml, sname) : std::vector<uint8_t>();
     const ggml_type native = shard.params.mode == GGML_SOLOS_NATIVE ? ml.get_tensor_meta((shard.base + ".weight").c_str())->type : GGML_TYPE_COUNT;
 
     std::vector<std::vector<uint8_t>> cut_payload;

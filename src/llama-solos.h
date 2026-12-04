@@ -87,6 +87,9 @@ struct llama_solos_weight {
     int64_t       out_full  = 0, in_full = 0;
     ggml_tensor * out_gather = nullptr;
     std::vector<ggml_tensor *> row_local;
+    // -sm tensor, a weight held whole on every card (llama-solos-tp.cpp, route REPLICATED) whose result mainline splits
+    // by rows: out_gather is split across the cards, so each card's gather keeps its own rows
+    bool          tp_rows_out = false;
 };
 
 enum {
@@ -170,6 +173,9 @@ struct llama_solos {
     // internal state between the load steps
     struct pending;
     std::shared_ptr<pending> load;
+
+    // the weights whose rows llama_prefetch_rows asks for (a table read lazily): unregistered when the model is freed
+    std::shared_ptr<void> prefetch_reg;
 };
 
 // 1. with the hyperparameters: read the solos.* metadata, check the architecture, build the registry and tell the
@@ -190,6 +196,14 @@ void llama_solos_finish(
         const std::vector<std::pair<std::string, ggml_tensor *>> & tensors_by_name,
         std::vector<std::unique_ptr<struct llama_mlock>> * lmlocks = nullptr);
 
+// --lazy-mode for a SOLOS weight the architecture reads lazily (TENSOR_READ_LAZY: a per-layer or n-gram table). True:
+// every tensor of the weight is read from the file's mapping on demand (not read at load, not mlocked, on the host,
+// whatever --load-mode says): on = always, auto = when the weight's tensors in the file exceed 4 GiB (mainline's rule,
+// on the whole table), off = never (the table is loaded as the rest of the model: --load-mode decides).
+bool llama_solos_table_lazy(const llama_model_loader & ml, const std::string & name);
+// llama_prefetch_rows on a SOLOS table read lazily: the file pages that rows `rows` of the table read are prefetched
+// (an n-gram table: each row's trellis blocks and scales). False: `t` is not such a table (mainline's prefetch runs).
+bool llama_solos_prefetch_rows(const ggml_tensor * t, const int32_t * rows, size_t n_rows);
 // A LoRA tensor named `name` on a SOLOS weight (or on a re-tiled mainline-typed tile): `handle` = the tensor the
 // graph holds for it, ne = (input features, output rows) as the tile table gives them. False: not a SOLOS weight.
 bool llama_solos_lora_target(const llama_solos & solos, const std::string & name, std::string & handle, int64_t ne[2]);
@@ -217,6 +231,7 @@ void llama_solos_cut_rows(const ggml_solos_params & full, ggml_type native,
         const std::vector<std::vector<uint8_t>> & payload, const std::vector<uint8_t> & scales, int64_t r0, int64_t r1,
         std::vector<std::vector<uint8_t>> & out_payload, std::vector<uint8_t> & out_scales);
 std::vector<std::string> llama_solos_payload_names(const llama_solos_unit & u);
+std::string llama_solos_scales_name(const llama_solos_unit & u);   // `<base>.solos.scales`, or an EXL3 matrix's own
 void llama_solos_fill_shard(llama_model_loader & ml, const llama_solos_unit & shard);
 
 // -sm tensor (llama-solos-tp.cpp; LLAMA_SOLOS_TENSOR_SPLIT=1, OFF by default). tp_begin / tp_end: around the

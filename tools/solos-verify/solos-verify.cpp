@@ -37,6 +37,7 @@ static int usage() {
     fprintf(stderr,
         "usage: llama-solos-verify check  MODEL.gguf [--threads N] [--n-gpu-layers N] [--tolerance X]\n"
         "       llama-solos-verify logits MODEL.gguf OUT.bin --tokens 1,2,3 [--n-vocab N] [--threads N] [--n-gpu-layers N]\n"
+        "       (logits and check: [--load-mode none|mmap|mlock|mmap+mlock|dio] [--lazy-mode on|auto|off])\n"
         "       llama-solos-verify tile   TILE.bin OUT.bin\n"
         "exit status: 0 passed, 1 the model could not be loaded or run, 2 usage, 3 check found a problem\n");
     return EXIT_USAGE;
@@ -187,6 +188,8 @@ int main(int argc, char ** argv) {
     int n_threads = 0;                                      // 0: not given
     int n_gpu_layers = 0;
     double tolerance = CHECK_TOLERANCE;
+    const char * load_mode = nullptr;   // as llama.cpp's --load-mode / --lazy-mode (nullptr: the default)
+    const char * lazy_mode = nullptr;
 
     int i = 3;
     if (command == "logits") {
@@ -208,6 +211,10 @@ int main(int argc, char ** argv) {
             n_threads = atoi(argv[++i]);
         } else if ((arg == "--n-gpu-layers" || arg == "-ngl") && i + 1 < argc) {
             n_gpu_layers = atoi(argv[++i]);
+        } else if (arg == "--load-mode" && i + 1 < argc) {
+            load_mode = argv[++i];
+        } else if (arg == "--lazy-mode" && i + 1 < argc) {
+            lazy_mode = argv[++i];
         } else if (arg == "--tolerance" && command == "check" && i + 1 < argc) {
             tolerance = atof(argv[++i]);
         } else {
@@ -230,6 +237,16 @@ int main(int argc, char ** argv) {
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = n_gpu_layers;
+    if (load_mode != nullptr) {
+        mparams.load_mode = llama_load_mode_from_str(load_mode);
+    }
+    if (lazy_mode != nullptr) {
+        const std::string m = lazy_mode;
+        if (m != "on" && m != "auto" && m != "off") {
+            return usage();
+        }
+        mparams.lazy_mode = m == "on" ? LLAMA_LAZY_MODE_ON : m == "auto" ? LLAMA_LAZY_MODE_AUTO : LLAMA_LAZY_MODE_OFF;
+    }
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     if (model == nullptr) {
         fprintf(stderr, "llama-solos-verify: failed to load %s\n", model_path);

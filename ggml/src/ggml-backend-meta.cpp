@@ -823,6 +823,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return src_ss[0];
         }
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            // [solos] a whole source gathered by an index split across the cards: each card gathers its own rows (a
+            // replicated SOLOS weight whose result mainline splits by rows, llama-solos-tp.cpp)
+            return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 

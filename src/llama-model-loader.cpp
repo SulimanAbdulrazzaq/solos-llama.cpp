@@ -1524,6 +1524,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if ((flags & TENSOR_READ_LAZY) && !is_solos) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    } else if ((flags & TENSOR_READ_LAZY) && llama_solos_table_lazy(*this, tn.str())) {
+        // [solos] a SOLOS table is several tensors: --lazy-mode decides on the whole table (llama_solos_table_lazy),
+        // then its handle is read lazily as any marked tensor (the table's other tensors: llama_solos_load_tensors)
+        const auto solos_handle = solos_alias.find(tn.str());
+        const std::string hname = solos_handle != solos_alias.end() ? solos_handle->second : tn.str();
+        const auto mode = lazy.mode;
+        lazy.mode = LLAMA_LAZY_MODE_ON;
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(hname.c_str()));
+        lazy.mode = mode;
     }
 
     ggml_tensor t_meta = *cur;

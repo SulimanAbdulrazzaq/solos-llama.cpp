@@ -1216,6 +1216,10 @@ struct llm_graph_context {
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
     // rows of a lookup table: ggml_get_rows, or the SOLOS lookup for a SOLOS weight
+    // [solos] the registry that stores w as a packed tile: this model's, else (a draft model) the target's, whose
+    // embedding or head the draft borrows through ctx_other; nullptr: a plain weight
+    const llama_solos * solos_for(const ggml_tensor * w) const;
+
     ggml_tensor * build_get_rows(
               ggml_tensor * w,
               ggml_tensor * ids) const;

@@ -252,6 +252,9 @@ static void solos_place_weight(llama_solos_weight & w, ggml_backend_buffer_type_
             if (u.scales != nullptr) {
                 place.buft[u.scales] = u.buft;
             }
+            if (u.in_gather != nullptr) {
+                place.buft.emplace(u.in_gather, u.buft);   // an exl3_parts matrix by columns: its gather beside its first shard
+            }
             if (u.extra != nullptr) {
                 ggml_tensor *& copy = codebooks[{ u.extra, u.buft }];
                 if (copy == nullptr) {
@@ -292,6 +295,9 @@ static void solos_place_weight(llama_solos_weight & w, ggml_backend_buffer_type_
             }
             u.extra = copy;
         }
+    }
+    if (w.composite != 0 && w.out_gather != nullptr && !w.units.empty() && w.units.front().buft != nullptr) {
+        place.buft[w.out_gather] = w.units.front().buft;   // -sm row: the gather of the matrices' rows on a device
     }
     if (weight_buft != cpu_buft) {
         // the maps of a fused expert weight's later parts sit beside its handle (part 0's map): a device node reads

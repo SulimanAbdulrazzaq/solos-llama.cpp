@@ -24,4 +24,7 @@ struct llama_model;
 
 // Fill the budget (bytes, over all devices) with host-resident SOLOS expert groups. no_alloc: count, place nothing.
 // Returns the bytes placed (or that would be placed). Runs once per model: a second context finds the groups placed.
-size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t budget, bool no_alloc);
+// An exl3_parts group (the block codec's experts) moves whole: its parts and their gathers, or nothing. parts_only:
+// only those groups, with their share of the budget by host bytes (the LRU, LLAMA_SOLOS_MOE_LRU=1, banks the others).
+size_t llama_solos_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t budget, bool no_alloc,
+        bool parts_only = false);

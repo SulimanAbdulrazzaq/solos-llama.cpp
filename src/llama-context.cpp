@@ -599,11 +599,16 @@ llama_context::llama_context(
             // a SOLOS model: LLAMA_SOLOS_MOE_LRU=1 asks for the per-expert LRU (llama-solos-lru.h); otherwise, or when
             // it cannot be made, the budget holds whole host-resident expert groups on their layer's device
             const char * lru_env = getenv("LLAMA_SOLOS_MOE_LRU");
+            size_t parts_used = 0;
             if (lru_env != nullptr && atoi(lru_env) != 0) {
-                solos_lru = llama_solos_lru_create(model, backend_ptrs, cparams.moe_cache_size, cparams.moe_cache_cpu_share, model.no_alloc());
+                // the block codec's expert groups are not banked: they take their share of the budget whole first
+                if (!model.no_alloc()) {
+                    parts_used = llama_solos_moe_cache(model, backend_ptrs, cparams.moe_cache_size, false, /*parts_only =*/ true);
+                }
+                solos_lru = llama_solos_lru_create(model, backend_ptrs, cparams.moe_cache_size - parts_used, cparams.moe_cache_cpu_share, model.no_alloc());
             }
             if (solos_lru == nullptr) {
-                llama_solos_moe_cache(model, backend_ptrs, cparams.moe_cache_size, model.no_alloc());
+                llama_solos_moe_cache(model, backend_ptrs, cparams.moe_cache_size - parts_used, model.no_alloc());
             }
         } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
@@ -3081,6 +3086,12 @@ ggml_cgraph * llama_context::graph_reserve(
     if (!solos_verified && gf && model.solos.active) {
         llama_solos_verify_graph(model.solos, gf);
         solos_verified = true;
+    }
+    if (!solos_other_verified && gf && cparams.ctx_other && llama_get_model(cparams.ctx_other)->solos.active) {
+        // [solos] a draft model reading its target's packed weights (an embedding or head it borrows) must read them
+        // through the target's SOLOS operations (llm_graph_context::solos_for)
+        llama_solos_verify_graph(llama_get_model(cparams.ctx_other)->solos, gf);
+        solos_other_verified = true;
     }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);

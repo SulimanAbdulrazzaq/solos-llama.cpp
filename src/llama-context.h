@@ -506,6 +506,7 @@ private:
 
     // true after the SOLOS check passes on a reserved graph: no SOLOS tensor is read outside a SOLOS operation
     bool solos_verified = false;
+    bool solos_other_verified = false;   // [solos] a draft against its SOLOS target (ctx_other)
 
     // the per-expert LRU MoE cache of a SOLOS model (LLAMA_SOLOS_MOE_LRU=1), freed with the context
     struct llama_solos_lru * solos_lru = nullptr;

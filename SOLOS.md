@@ -64,7 +64,26 @@ llama.cpp's speculative decoding works with a SOLOS file when built from this br
 A DFlash draft has no token embeddings or output head of its own and borrows the target's; this fork reads them from
 their packed form. Checked on CPU with Inkling 2 Mini at 2.43 BPW and the community DFlash2 draft: the answers are
 identical with and without the draft (greedy). Not yet run on a GPU, and no speed is claimed: on a CPU a draft step
-checks several tokens at once, so it is faster on code and slower on plain text.
+checks several tokens at once, so it is faster on code and slower on plain text. EAGLE3 and Gemma 4 assistant drafts
+that borrow the target's embedding or head read them the same way (built, not yet run with such a draft).
+
+### RAM or SSD for a large table
+
+A model with a large per-layer or n-gram table (Qwen4) chooses where the table lives with llama.cpp's `--lazy-mode`:
+
+| `--lazy-mode` | The table |
+|---|---|
+| `on` | on the SSD, read on demand; the rows of each lookup are prefetched |
+| `off` | in RAM with the model (`--mlock` pins it) |
+| `auto` (default) | on the SSD when it is larger than 4 GiB, else in RAM |
+
+Only the table moves: `-lzm on -lm none` keeps every other weight in RAM and the table on the SSD. Checked on CPU: the
+same output in every combination.
+
+### Several GPUs and the MoE cache
+
+`-sm row`, `-sm tensor` (with `LLAMA_SOLOS_TENSOR_SPLIT=1`) and `--moe-cache-mib` also take the EXL3 tile forms (row
+groups, kept parts, their experts). Built and checked on CPU; not yet run on GPUs.
 
 ## Backends
 
@@ -91,6 +110,7 @@ WikiText-2 perplexity (4 x 512 tokens): 7.136 with the tensor-core prefill, 7.14
 |---|---|---|
 | `GGML_SOLOS_EXL3_MMA` | `1` | EXL3 prefill on the tensor cores (sm_80+). `0`: the plain kernels |
 | `GGML_SOLOS_EXL3_TILE` | `1` | EXL3 generation (up to 8 tokens) by the tile kernels. `0`: the plain kernels |
+| `LLAMA_SOLOS_TENSOR_SPLIT` | `0` | `1`: SOLOS weights take part in `-sm tensor` (else they stay on the CPU there) |
 
 ## Checks
 
